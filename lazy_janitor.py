@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.18.0"
+VERSION = "1.19.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -1220,7 +1220,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
     state = {
         "tab": 0,  # 0 다운로드, 1 휴지통, 2 앱
         "cursor": [0, 0, 0, 0],
-        "status": "", "busy": False,
+        "status": "", "busy": False, "log": [],
         "confirm": None,  # (메시지, 실행 함수)
         "dl_recent": True,
         "dl_trash_installers": True,
@@ -1248,6 +1248,11 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
     def dl_visible():
         return [i for i in state["dl_items"]
                 if i["category"] not in state["dl_disabled_categories"]]
+
+    def log(message):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        state["log"].append(f"[{stamp}] {message}")
+        state["log"] = state["log"][-50:]
 
     def refresh_downloads():
         try:
@@ -1375,6 +1380,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             elif key in (ord("y"), ord("Y")):
                 state["confirm"] = None
                 state["busy"] = True
+                state["log"] = []
+                log(pending["message"])
                 state["status"] = "⏳ 작업 중입니다..."
 
                 def run_action(action=pending["action"]):
@@ -1382,10 +1389,12 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         action()
                     except Exception as exc:
                         state["status"] = f"실패: {exc}"
+                        log(f"실패: {exc}")
                     # 삭제·이동이 끝나면 필터를 꺼서 전체 목록으로
                     state["filter"][state["tab"]] = ""
                     state["dl_disabled_categories"] = set()
                     state["cursor"][state["tab"]] = 0
+                    log(state["status"])
                     state["busy"] = False
 
                 threading.Thread(target=run_action, daemon=True).start()
@@ -1654,13 +1663,17 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     trash_paths = []
                     for a, token, leftovers in plan:
                         if token:
+                            log(f"brew uninstall --cask {token} 실행 중")
                             result = subprocess.run(
                                 ["brew", "uninstall", "--cask", token],
                                 capture_output=True, text=True)
                             if result.returncode == 0:
                                 done += 1
+                                log(f"{a['name']} 삭제 완료")
                             else:
                                 failed.append(a["name"])
+                                err = (result.stderr or "").strip()
+                                log(f"{a['name']} 실패: {err[-200:]}")
                         else:
                             trash_paths.append(a["path"])
                             trash_paths.extend(p for p, _ in leftovers)
@@ -1672,6 +1685,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         deleted, move_failed = delete_permanently(
                             [(p, sizes.get(str(p), 0))
                              for p in trash_paths], history_path)
+                        if move_failed:
+                            log("권한 부족 — 관리자 암호로 재시도합니다")
                         if move_failed and admin_remove(
                                 [f["path"] for f in move_failed],
                                 True, trash_dir):
@@ -1686,6 +1701,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         moved, move_failed = move_to_trash(
                             trash_paths, history_path=history_path,
                             trash_dir=trash_dir)
+                        if move_failed:
+                            log("권한 부족 — 관리자 암호로 재시도합니다")
                         if move_failed and admin_remove(
                                 [f["path"] for f in move_failed],
                                 False, trash_dir):
@@ -1720,6 +1737,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         moved, failed = move_to_trash(
                             [a["path"] for a in selected],
                             history_path=history_path, trash_dir=trash_dir)
+                        if failed:
+                            log("권한 부족 — 관리자 암호로 재시도합니다")
                         if failed and admin_remove(
                                 [f["path"] for f in failed],
                                 False, trash_dir):
@@ -1749,6 +1768,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         return True
 
     def handle_key(key):
+        if not state["busy"] and state["log"]:
+            state["log"] = []
         result = _handle_key(key)
         if caps_lock_on() and state["searching"] is None:
             notice = "캡스록이 켜져 있습니다"
@@ -1937,7 +1958,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                      and idx == (0 if tab == 1 else 2 if tab == 3 else 1))
                  or title == sort_col[0] else title, w, a)
                 for idx, (title, w, a) in enumerate(columns)]
-            list_top, list_bottom = 5, height - 3
+            log_rows = 6 if (state["busy"] or state["log"]) else 0
+            list_top = 5
+            list_bottom = height - 3 - log_rows
             put(list_top, "  " + _table_row(columns),
                 curses.A_BOLD | curses.A_UNDERLINE)
             visible = max(1, list_bottom - list_top - 1)
@@ -1995,6 +2018,12 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     curses.A_BOLD)
             elif state["status"]:
                 put(height - 2, state["status"])
+            if log_rows:
+                put(height - 3 - log_rows, "─ 로그 " + "─" * 40,
+                    curses.A_DIM)
+                for i, line in enumerate(state["log"][-(log_rows - 1):]):
+                    put(height - 2 - log_rows + i, "  " + line,
+                        curses.A_DIM)
             put(height - 1, footer, curses.A_DIM)
             stdscr.refresh()
 
