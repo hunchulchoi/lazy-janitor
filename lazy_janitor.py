@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.23.1"
+VERSION = "1.24.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -2336,6 +2336,13 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     except curses.error:
                         pass
 
+            def put_at(row, col, text, attr=0):
+                if 0 <= row < height and 0 <= col < width:
+                    try:
+                        stdscr.addstr(row, col, text, attr)
+                    except curses.error:
+                        pass
+
             titles = ["1 다운로드", "2 휴지통", "3 앱", "4 히스토리",
                       "5 도커", "6 캐시", "0 분석"]
             order = [6, 0, 1, 2, 3, 4, 5]
@@ -2593,38 +2600,55 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 marker = "> " if index == cursor else "  "
                 put(list_top + 1 + offset, marker + text, attr)
 
-            if state["confirm"] is not None and state["confirm"]["lines"]:
+            if state["confirm"] is not None:
                 pending = state["confirm"]
                 lines = pending["lines"]
-                put(4, pending["title"], curses.A_BOLD
-                    | curses.color_pair(3))
-                visible_lines = max(1, height - 3 - 5)
-                pending["scroll"] = min(
-                    pending["scroll"],
-                    max(0, len(lines) - visible_lines))
-                name_w = max(24, width - 40)
-                for offset, (name, size, extra) in enumerate(
-                        lines[pending["scroll"]:
-                              pending["scroll"] + visible_lines]):
-                    tier = size_tier(size)
-                    attr = curses.color_pair(3 + tier) if tier else 0
-                    if tier == 3:
-                        attr |= curses.A_BOLD
-                    put(5 + offset, "  " + _table_row([
-                        (name, name_w, "left"),
-                        (human_size(size), 10, "right"),
-                        (extra, 20, "left")]), attr)
-                if len(lines) > visible_lines:
-                    put(height - 3,
-                        f"  {pending['scroll'] + 1}–"
-                        f"{min(len(lines), pending['scroll'] + visible_lines)}"
-                        f" / {len(lines)}개 · j/k 스크롤", curses.A_DIM)
+                box_w = min(78, width - 4)
+                visible_lines = min(len(lines), max(1, height - 12))
+                box_h = visible_lines + (7 if lines else 6)
+                box_h = min(box_h, height - 2)
+                top = max(0, (height - box_h) // 2)
+                left = max(0, (width - box_w) // 2)
+                inner = box_w - 4
+                border = curses.A_BOLD | curses.color_pair(3)
+                put_at(top, left, "╭" + "─" * (box_w - 2) + "╮", border)
+                for r in range(top + 1, top + box_h - 1):
+                    put_at(r, left, "│" + " " * (box_w - 2) + "│", border)
+                put_at(top + box_h - 1, left,
+                       "╰" + "─" * (box_w - 2) + "╯", border)
+                put_at(top + 1, left + 2,
+                       _pad(pending["title"], inner),
+                       curses.A_BOLD | curses.color_pair(3))
+                put_at(top + 2, left + 2,
+                       _pad(pending["message"], inner), curses.A_BOLD)
+                if lines:
+                    pending["scroll"] = min(
+                        pending["scroll"],
+                        max(0, len(lines) - visible_lines))
+                    name_w = max(16, inner - 34)
+                    for offset, (name, size, extra) in enumerate(
+                            lines[pending["scroll"]:
+                                  pending["scroll"] + visible_lines]):
+                        tier = size_tier(size)
+                        attr = curses.color_pair(3 + tier) if tier else 0
+                        if tier == 3:
+                            attr |= curses.A_BOLD
+                        put_at(top + 4 + offset, left + 2,
+                               _table_row([
+                                   (name, name_w, "left"),
+                                   (human_size(size), 10, "right"),
+                                   (extra, 18, "left")]), attr)
+                    if len(lines) > visible_lines:
+                        put_at(top + box_h - 3, left + 2,
+                               f"{pending['scroll'] + 1}–"
+                               f"{min(len(lines), pending['scroll'] + visible_lines)}"
+                               f" / {len(lines)}개 · j/k 스크롤",
+                               curses.A_DIM)
+                put_at(top + box_h - 2, left + 2,
+                       "[y] 실행    [n/Esc] 취소", curses.A_BOLD)
             if state["searching"] is not None:
                 put(height - 2, f"검색: {state['searching']}▌  "
                                 "(Enter 적용 · Esc 취소)", curses.A_BOLD)
-            elif state["confirm"] is not None:
-                put(height - 2, state["confirm"]["message"] + "  [y/N]",
-                    curses.A_BOLD)
             elif state["status"]:
                 put(height - 2, state["status"])
             if log_rows:
