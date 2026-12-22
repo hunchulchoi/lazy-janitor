@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.28.0"
+VERSION = "1.29.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -1710,6 +1710,51 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                             "lines": lines or [], "title": title or message,
                             "scroll": 0}
 
+    def start_busy(action, message):
+        state["busy"] = True
+        state["log"] = []
+        log(message)
+        state["status"] = "⏳ 작업 중입니다..."
+
+        def run_action():
+            try:
+                action()
+            except Exception as exc:
+                state["status"] = f"실패: {exc}"
+                log(f"실패: {exc}")
+            state["filter"][state["tab"]] = ""
+            state["dl_disabled_categories"] = set()
+            state["cursor"][state["tab"]] = 0
+            log(state["status"])
+            state["busy"] = False
+
+        threading.Thread(target=run_action, daemon=True).start()
+
+    def run_docker_delete(targets, force):
+        for i in targets:
+            log(f"{i['category']} 삭제 중: {i['name']}")
+        done, failed = delete_docker(targets, force)
+        for name, err in failed:
+            log(f"실패 {name}: {err}")
+        state["status"] = (
+            f"도커 {done}개 삭제"
+            + (f", {len(failed)}개 실패" if failed else ""))
+        record_events(
+            [("영구 삭제", i["name"], "docker", i["size"])
+             for i in targets[:done]], history_path)
+        refresh_docker()
+        if failed and not force:
+            failed_names = {name for name, _ in failed}
+            state["notice"] = {
+                "title": "도커 삭제 실패",
+                "message": f"{len(failed)}개가 사용 중이라 삭제되지 "
+                           "않았습니다. 강제로 삭제할까요? "
+                           "(멈춘 컨테이너도 함께 지워집니다)",
+                "hint": "[y] 강제 삭제    [n/Esc] 취소",
+                "action": "docker_force",
+                "items": [i for i in targets
+                          if i["name"] in failed_names]}
+
     def clean_candidates(pairs):
         """pairs: [(후보, 선택 항목 목록 또는 None=전체)]"""
         total = 0
@@ -1791,25 +1836,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 pending["scroll"] = max(0, pending["scroll"] - 10)
             elif key in (ord("y"), ord("Y")):
                 state["confirm"] = None
-                state["busy"] = True
-                state["log"] = []
-                log(pending["message"])
-                state["status"] = "⏳ 작업 중입니다..."
-
-                def run_action(action=pending["action"]):
-                    try:
-                        action()
-                    except Exception as exc:
-                        state["status"] = f"실패: {exc}"
-                        log(f"실패: {exc}")
-                    # 삭제·이동이 끝나면 필터를 꺼서 전체 목록으로
-                    state["filter"][state["tab"]] = ""
-                    state["dl_disabled_categories"] = set()
-                    state["cursor"][state["tab"]] = 0
-                    log(state["status"])
-                    state["busy"] = False
-
-                threading.Thread(target=run_action, daemon=True).start()
+                start_busy(pending["action"], pending["message"])
             else:
                 state["confirm"] = None
                 state["status"] = "취소했습니다"
@@ -1824,6 +1851,14 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             if notice["action"] == "quit":
                 state["notice"] = None
                 return key not in (ord("y"), ord("q"), 10, 13)
+            if notice["action"] == "docker_force":
+                items = notice.get("items") or []
+                state["notice"] = None
+                if key == ord("y") and items:
+                    start_busy(
+                        lambda: run_docker_delete(items, True),
+                        f"도커 항목 {len(items)}개를 강제 삭제합니다")
+                return True
             if notice["action"] == "update" and key == ord("y"):
                 state["notice"] = None
                 state["update_requested"] = True
@@ -2312,18 +2347,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     targets = [items[cursor]]
 
                 def delete_targets(targets=targets, force=force):
-                    for i in targets:
-                        log(f"{i['category']} 삭제 중: {i['name']}")
-                    done, failed = delete_docker(targets, force)
-                    for name, err in failed:
-                        log(f"실패 {name}: {err}")
-                    state["status"] = (
-                        f"도커 {done}개 삭제"
-                        + (f", {len(failed)}개 실패" if failed else ""))
-                    record_events(
-                        [("영구 삭제", i["name"], "docker", i["size"])
-                         for i in targets[:done]], history_path)
-                    refresh_docker()
+                    run_docker_delete(targets, force)
                 confirm(
                     f"도커 항목 {len(targets)}개를 "
                     + ("강제 삭제할까요? 되돌릴 수 없습니다."
