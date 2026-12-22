@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.17.1"
+VERSION = "1.18.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -424,6 +424,31 @@ def apply_plan(root: Path, items, history_path: Path = HISTORY_PATH,
     ]
     return move_items(pairs, str(root), history_path)
 
+
+
+
+def admin_remove(paths, permanent, trash_dir):
+    """권한이 없어 실패한 경로를 관리자 암호 입력 후 지운다/옮긴다.
+
+    성공하면 True. macOS에서만 동작한다.
+    """
+    if sys.platform != "darwin" or not paths:
+        return False
+    import shlex
+    cmds = []
+    for path in paths:
+        q = shlex.quote(str(path))
+        if permanent:
+            cmds.append(f"rm -rf {q}")
+        else:
+            cmds.append(f"mv {q} {shlex.quote(str(trash_dir))}/")
+    script = " && ".join(cmds)
+    apple = script.replace("\\", "\\\\").replace('"', '\\"')
+    result = subprocess.run(
+        ["osascript", "-e",
+         f'do shell script "{apple}" with administrator privileges'],
+        capture_output=True, text=True)
+    return result.returncode == 0
 
 
 def delete_permanently(targets, history_path: Path = HISTORY_PATH):
@@ -1195,7 +1220,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
     state = {
         "tab": 0,  # 0 다운로드, 1 휴지통, 2 앱
         "cursor": [0, 0, 0, 0],
-        "status": "",
+        "status": "", "busy": False,
         "confirm": None,  # (메시지, 실행 함수)
         "dl_recent": True,
         "dl_trash_installers": True,
@@ -1349,16 +1374,29 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 pending["scroll"] = max(0, pending["scroll"] - 10)
             elif key in (ord("y"), ord("Y")):
                 state["confirm"] = None
-                pending["action"]()
-                # 삭제·이동이 끝나면 필터를 꺼서 전체 목록으로 돌아간다
-                state["filter"][state["tab"]] = ""
-                state["dl_disabled_categories"] = set()
-                state["cursor"][state["tab"]] = 0
+                state["busy"] = True
+                state["status"] = "⏳ 작업 중입니다..."
+
+                def run_action(action=pending["action"]):
+                    try:
+                        action()
+                    except Exception as exc:
+                        state["status"] = f"실패: {exc}"
+                    # 삭제·이동이 끝나면 필터를 꺼서 전체 목록으로
+                    state["filter"][state["tab"]] = ""
+                    state["dl_disabled_categories"] = set()
+                    state["cursor"][state["tab"]] = 0
+                    state["busy"] = False
+
+                threading.Thread(target=run_action, daemon=True).start()
             else:
                 state["confirm"] = None
                 state["status"] = "취소했습니다"
             return True
 
+        if state["busy"]:
+            state["status"] = "⏳ 작업 중입니다. 잠시만 기다려주세요"
+            return True
         # 앱 목록 로딩 중에는 커서 이동·선택·삭제를 막는다
         # (탭 이동과 종료는 허용)
         if (state["tab"] == 2 and state["apps_loading"]
@@ -1470,14 +1508,16 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                             history_path)
                         state["status"] = (
                             f"{deleted}개 영구 삭제"
-                            + (f", {len(failed)}개 실패" if failed else ""))
+                            + (f", {len(failed)}개 실패 "
+                           f"({Path(failed[0]).name} 등)" if failed else ""))
                     else:
                         moved, failed = move_to_trash(
                             [i["path"] for i in targets],
                             history_path=history_path, trash_dir=trash_dir)
                         state["status"] = (
                             f"{len(moved)}개 휴지통으로 이동"
-                            + (f", {len(failed)}개 실패" if failed else "")
+                            + (f", {len(failed)}개 실패 "
+                           f"({Path(failed[0]).name} 등)" if failed else "")
                             + " (u로 되돌리기 가능)")
                     refresh_downloads()
                 confirm(
@@ -1512,7 +1552,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         trash_dir=trash_dir)
                     state["status"] = (
                         f"{len(moved)}개 정리 완료"
-                        + (f", {len(failed)}개 실패" if failed else ""))
+                        + (f", {len(failed)}개 실패 "
+                           f"({Path(failed[0]).name} 등)" if failed else ""))
                     refresh_downloads()
                 ordered = sorted(
                     items,
@@ -1540,7 +1581,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                             history_path=history_path)
                         state["status"] = (
                             f"{deleted}개 삭제, {human_size(freed)} 확보"
-                            + (f", {len(failed)}개 실패" if failed else ""))
+                            + (f", {len(failed)}개 실패 "
+                           f"({Path(failed[0]).name} 등)" if failed else ""))
                         refresh_trash()
                     confirm(
                         f"수정일 30일 지난 항목 {len(old)}개"
@@ -1562,7 +1604,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                             trash_dir, history_path=history_path)
                         state["status"] = (
                             f"{deleted}개 삭제, {human_size(freed)} 확보"
-                            + (f", {len(failed)}개 실패" if failed else ""))
+                            + (f", {len(failed)}개 실패 "
+                           f"({Path(failed[0]).name} 등)" if failed else ""))
                         refresh_trash()
                     confirm(
                         f"휴지통 전체 {len(items)}개"
@@ -1629,6 +1672,13 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         deleted, move_failed = delete_permanently(
                             [(p, sizes.get(str(p), 0))
                              for p in trash_paths], history_path)
+                        if move_failed and admin_remove(
+                                [f["path"] for f in move_failed],
+                                True, trash_dir):
+                            record_events(
+                                [("영구 삭제", f["path"], "", 0)
+                                 for f in move_failed], history_path)
+                            move_failed = []
                         if not move_failed:
                             done += len(plan) - brew_count
                         failed.extend(f["path"] for f in move_failed)
@@ -1636,12 +1686,17 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         moved, move_failed = move_to_trash(
                             trash_paths, history_path=history_path,
                             trash_dir=trash_dir)
+                        if move_failed and admin_remove(
+                                [f["path"] for f in move_failed],
+                                False, trash_dir):
+                            move_failed = []
                         if not move_failed:
                             done += len(plan) - brew_count
                         failed.extend(f["path"] for f in move_failed)
                     state["status"] = (
                         f"정식 삭제 {done}개 앱"
-                        + (f", {len(failed)}개 실패" if failed else "")
+                        + (f", {len(failed)}개 실패 "
+                           f"({Path(failed[0]).name} 등)" if failed else "")
                         + ("" if permanent
                            else " (휴지통행은 u로 되돌리기 가능)"))
                     refresh_apps()
@@ -1665,6 +1720,11 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         moved, failed = move_to_trash(
                             [a["path"] for a in selected],
                             history_path=history_path, trash_dir=trash_dir)
+                        if failed and admin_remove(
+                                [f["path"] for f in failed],
+                                False, trash_dir):
+                            moved += [f["path"] for f in failed]
+                            failed = []
                         state["status"] = (
                             f"{len(moved)}개 휴지통으로 이동"
                             + (f", {len(failed)}개 실패"
