@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -688,6 +688,32 @@ def dir_total_size(path) -> int:
             except OSError:
                 pass
     return total
+
+
+
+_cg_flags_state = None
+
+
+def caps_lock_on() -> bool:
+    """macOS 캡스록 상태. 터미널 입력만으로는 Shift와 구분이 안 돼
+    CoreGraphics의 현재 플래그를 직접 읽는다."""
+    global _cg_flags_state
+    if sys.platform != "darwin":
+        return False
+    try:
+        if _cg_flags_state is None:
+            import ctypes
+            cg = ctypes.CDLL(
+                "/System/Library/Frameworks/CoreGraphics.framework/"
+                "CoreGraphics")
+            cg.CGEventSourceFlagsState.restype = ctypes.c_uint64
+            cg.CGEventSourceFlagsState.argtypes = [ctypes.c_int]
+            _cg_flags_state = cg.CGEventSourceFlagsState
+        # 1 = kCGEventSourceStateHIDSystemState,
+        # 0x10000 = kCGEventFlagMaskAlphaShift (캡스록)
+        return bool(_cg_flags_state(1) & 0x10000)
+    except Exception:
+        return False
 
 
 def human_size(size: int) -> str:
@@ -1664,9 +1690,12 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 for i, t in enumerate(titles))
             put(0, f"Lazy Janitor {VERSION} — 다운로드·휴지통·앱 정리",
                 curses.A_BOLD)
-            put(1, header + ("   [한글 입력 상태 — 키는 그대로 동작]"
-                             if state["korean_input"] else ""),
-                curses.color_pair(3))
+            tags = ""
+            if state["korean_input"]:
+                tags += "   [한글 입력 상태 — 키는 그대로 동작]"
+            if caps_lock_on():
+                tags += "   [캡스록 켜짐]"
+            put(1, header + tags, curses.color_pair(3))
             if state["update"]:
                 put(4, f"★ 새 버전 {state['update']} 있음 — "
                        "U 눌러 업데이트하세요 ★",
