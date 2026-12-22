@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.12.1"
+VERSION = "1.13.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -664,6 +664,20 @@ def app_last_used(paths):
     return result
 
 
+def dir_total_size(path) -> int:
+    """폴더 안 모든 파일 크기의 합. 읽을 수 없는 건 건너뛴다."""
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames
+                       if not os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                pass
+    return total
+
+
 def human_size(size: int) -> str:
     size = float(size)
     for unit in ("B", "KB", "MB", "GB"):
@@ -1142,7 +1156,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "dl_recent": True,
         "dl_trash_installers": True,
         "dl_disabled_categories": set(),
-        "dl_selected": set(),
+        "dl_selected": set(), "dl_total": 0,
         "dl_items": [],
         "trash_items": None,
         "apps": None,
@@ -1168,6 +1182,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
     def refresh_downloads():
         try:
+            state["dl_total"] = dir_total_size(root)
             state["dl_items"] = scan(
                 root,
                 exclude_recent_days=7 if state["dl_recent"] else 0,
@@ -1646,7 +1661,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
             if tab == 0:
                 trash_count = sum(1 for i in items if i["action"] == "trash")
-                put(2, f"{root} · 정리 대상 {len(items)}개"
+                put(2, f"다운로드 전체 {human_size(state['dl_total'])} · "
+                       f"정리 대상 {len(items)}개"
                        + (f" · 선택 {len(state['dl_selected'])}개"
                           if state["dl_selected"] else "") + " · "
                        f"{human_size(sum(i['size'] for i in items))}"
@@ -1680,8 +1696,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             elif tab == 1:
                 now = time.time()
                 old = [i for i in items if now - i["mtime"] >= 30 * 86400]
-                put(2, f"휴지통 {len(items)}개 · "
+                put(2, f"휴지통 전체 "
                        f"{human_size(sum(i['size'] for i in items))} · "
+                       f"{len(items)}개 · "
                        f"30일 지난 것 {len(old)}개 "
                        f"({human_size(sum(i['size'] for i in old))})")
                 put(3, "날짜는 휴지통에 넣은 날이 아니라 파일 수정일 기준입니다.")
