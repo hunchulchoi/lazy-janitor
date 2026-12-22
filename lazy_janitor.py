@@ -96,6 +96,47 @@ def run_self_update() -> bool:
     return result.returncode == 0
 
 
+SORT_MODES = ["이름순", "크기 큰순", "크기 작은순", "최신순", "오래된순",
+              "종류순"]
+
+
+def sort_items(items, mode: int):
+    def name_of(i):
+        return display_name(i.get("name") or i["path"].name).lower()
+    if mode == 1:
+        return sorted(items, key=lambda i: -i["size"])
+    if mode == 2:
+        return sorted(items, key=lambda i: i["size"])
+    if mode == 3:
+        return sorted(items, key=lambda i: -i["mtime"])
+    if mode == 4:
+        return sorted(items, key=lambda i: i["mtime"])
+    if mode == 5:
+        return sorted(items, key=lambda i: (i.get("category", ""),
+                                            name_of(i)))
+    return sorted(items, key=name_of)
+
+
+def filter_items(items, query: str):
+    if not query:
+        return list(items)
+    q = display_name(query).lower()
+    return [i for i in items
+            if q in display_name(i.get("name") or i["path"].name).lower()
+            or q in display_name(i.get("category", "")).lower()]
+
+
+def size_tier(size: int) -> int:
+    """0 기본, 1 노랑(10MB+), 2 자홍(100MB+), 3 빨강(1GB+)."""
+    if size >= 1024 ** 3:
+        return 3
+    if size >= 100 * 1024 ** 2:
+        return 2
+    if size >= 10 * 1024 ** 2:
+        return 1
+    return 0
+
+
 def display_name(name) -> str:
     return unicodedata.normalize("NFC", str(name))
 
@@ -833,6 +874,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "app_selected": set(),
         "update": None,
         "update_requested": False,
+        "sort": [0, 1, 1],       # 탭별 정렬 모드 (휴지통·앱은 크기 큰순)
+        "filter": ["", "", ""],  # 탭별 검색어
+        "searching": None,       # 검색 입력 중이면 버퍼 문자열
     }
 
     def _check_update_async():
@@ -868,11 +912,15 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
     refresh_downloads()
 
     def current_list():
-        if state["tab"] == 0:
-            return dl_visible()
-        if state["tab"] == 1:
-            return state["trash_items"] or []
-        return state["apps"] or []
+        tab = state["tab"]
+        if tab == 0:
+            base = dl_visible()
+        elif tab == 1:
+            base = state["trash_items"] or []
+        else:
+            base = state["apps"] or []
+        return sort_items(filter_items(base, state["filter"][tab]),
+                          state["sort"][tab])
 
     def do_undo():
         restored, failed = undo_last(history_path=history_path)
@@ -891,6 +939,21 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
     def handle_key(key):
         """종료하면 False."""
+        if state["searching"] is not None:
+            if key in (10, 13):  # Enter: 검색 적용
+                state["filter"][state["tab"]] = state["searching"]
+                state["searching"] = None
+                state["cursor"][state["tab"]] = 0
+                state["status"] = (
+                    f"검색: {state['filter'][state['tab']]}"
+                    if state["filter"][state["tab"]] else "검색 해제")
+            elif key == 27:  # Esc: 취소
+                state["searching"] = None
+            elif key in (127, 263):  # Backspace
+                state["searching"] = state["searching"][:-1]
+            elif isinstance(key, str) and key.isprintable():
+                state["searching"] += key
+            return True
         if state["confirm"] is not None:
             message, action = state["confirm"]
             state["confirm"] = None
@@ -904,8 +967,21 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         items = current_list()
         cursor = state["cursor"][tab]
 
-        if key in (ord("q"), 27):
+        if key == ord("q"):
             return False
+        if key == 27:  # Esc: 검색 해제, 없으면 종료
+            if state["filter"][tab]:
+                state["filter"][tab] = ""
+                state["cursor"][tab] = 0
+                state["status"] = "검색 해제"
+                return True
+            return False
+        if key == ord("/"):
+            state["searching"] = state["filter"][tab]
+        elif key == ord("s"):
+            state["sort"][tab] = (state["sort"][tab] + 1) % len(SORT_MODES)
+            state["cursor"][tab] = 0
+            state["status"] = f"정렬: {SORT_MODES[state['sort'][tab]]}"
         if key == 9 or key == curses.KEY_RIGHT:  # Tab / →
             state["tab"] = (tab + 1) % 3
         elif key == curses.KEY_BTAB or key == curses.KEY_LEFT:
@@ -1053,6 +1129,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)
             curses.init_pair(2, curses.COLOR_RED, -1)
             curses.init_pair(3, curses.COLOR_CYAN, -1)
+            curses.init_pair(4, curses.COLOR_YELLOW, -1)
+            curses.init_pair(5, curses.COLOR_MAGENTA, -1)
+            curses.init_pair(6, curses.COLOR_RED, -1)
         except curses.error:
             pass
         while True:
@@ -1079,6 +1158,12 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             if state["update"]:
                 put(4, f"새 버전 {state['update']} 있음 — U 눌러 업데이트",
                     curses.A_BOLD | curses.color_pair(3))
+            else:
+                info = f"정렬: {SORT_MODES[state['sort'][tab]]}(s)"
+                if state["filter"][tab]:
+                    info += f" · 검색: {state['filter'][tab]} (Esc 해제)"
+                info += " · 크기 색: 노랑 10MB+ · 자홍 100MB+ · 빨강 1GB+"
+                put(4, info, curses.A_DIM)
 
             if tab == 0:
                 trash_count = sum(1 for i in items if i["action"] == "trash")
@@ -1104,9 +1189,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         ("휴지통" if i["action"] == "trash"
                          else DEST_ROOT_NAME + "/" + i["category"] + "/",
                          16, "left")]),
-                     i["action"] == "trash")
+                     i["action"] == "trash", i["size"])
                     for i in items]
-                footer = ("↑↓/jk 이동 · 스페이스 종류만 보기 · a/Enter 정리 실행 · "
+                footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 종류만 보기 · a/Enter 정리 실행 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
             elif tab == 1:
                 now = time.time()
@@ -1126,9 +1211,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         (datetime.fromtimestamp(i["mtime"])
                          .strftime("%Y-%m-%d"), 10, "left"),
                         (f"{int((now - i['mtime']) // 86400)}일",
-                         10, "right")]), False)
+                         10, "right")]), False, i["size"])
                     for i in items]
-                footer = ("↑↓/jk 이동 · e 30일 지난 것만 비우기 · E 전체 비우기 · "
+                footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · e 30일 지난 것만 비우기 · E 전체 비우기 · "
                           "g 새로고침 · Tab 탭 이동 · q 종료")
             else:
                 put(2, f"앱 {len(items)}개 · "
@@ -1147,9 +1232,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         (human_size(a["size"]), 10, "right"),
                         (datetime.fromtimestamp(a["mtime"])
                          .strftime("%Y-%m-%d"), 10, "left"),
-                        (a["location"], 18, "left")]), False)
+                        (a["location"], 18, "left")]), False, a["size"])
                     for a in items]
-                footer = ("↑↓/jk 이동 · 스페이스 선택 · a/Enter 선택한 앱 휴지통으로 · "
+                footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 선택 · a/Enter 선택한 앱 휴지통으로 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
 
             list_top, list_bottom = 5, height - 3
@@ -1161,16 +1246,25 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 start = cursor - visible + 1
             if not rows:
                 put(list_top + 1, "  (항목 없음)")
-            for offset, (text, is_trash) in enumerate(
+            for offset, (text, is_trash, size) in enumerate(
                     rows[start:start + visible]):
                 index = start + offset
                 attr = curses.color_pair(1) if index == cursor else 0
-                if is_trash and index != cursor:
-                    attr = curses.color_pair(2)
+                if index != cursor:
+                    tier = size_tier(size)
+                    if tier:
+                        attr = curses.color_pair(3 + tier)
+                        if tier == 3:
+                            attr |= curses.A_BOLD
+                    elif is_trash:
+                        attr = curses.color_pair(2)
                 marker = "> " if index == cursor else "  "
                 put(list_top + 1 + offset, marker + text, attr)
 
-            if state["confirm"] is not None:
+            if state["searching"] is not None:
+                put(height - 2, f"검색: {state['searching']}▌  "
+                                "(Enter 적용 · Esc 취소)", curses.A_BOLD)
+            elif state["confirm"] is not None:
                 put(height - 2, state["confirm"][0] + "  [y/N]",
                     curses.A_BOLD)
             elif state["status"]:
@@ -1178,9 +1272,12 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             put(height - 1, footer, curses.A_DIM)
             stdscr.refresh()
 
-            key = stdscr.getch()
-            if key == -1:
+            try:
+                key = stdscr.get_wch()
+            except curses.error:
                 continue
+            if isinstance(key, str) and len(key) == 1 and ord(key) < 256:
+                key = ord(key)
             if not handle_key(key):
                 break
 
