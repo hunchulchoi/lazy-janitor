@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.15.0"
+VERSION = "1.15.1"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -1294,7 +1294,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                             "lines": lines or [], "title": title or message,
                             "scroll": 0}
 
-    def handle_key(key):
+    def _handle_key(key):
         """종료하면 False."""
         if state["searching"] is not None:
             if key in (10, 13):  # Enter: 검색 적용
@@ -1655,6 +1655,16 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             refresh_history()
         return True
 
+    def handle_key(key):
+        result = _handle_key(key)
+        if caps_lock_on() and state["searching"] is None:
+            notice = "캡스록이 켜져 있습니다"
+            if state["status"] and notice not in state["status"]:
+                state["status"] = f"{notice} · {state['status']}"
+            elif not state["status"]:
+                state["status"] = notice
+        return result
+
     def draw(stdscr):
         curses.curs_set(0)
         stdscr.timeout(500)  # 업데이트 알림을 제때 그리려고 주기적으로 다시 그린다
@@ -1693,8 +1703,6 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             tags = ""
             if state["korean_input"]:
                 tags += "   [한글 입력 상태 — 키는 그대로 동작]"
-            if caps_lock_on():
-                tags += "   [캡스록 켜짐]"
             put(1, header + tags, curses.color_pair(3))
             if state["update"]:
                 put(4, f"★ 새 버전 {state['update']} 있음 — "
