@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.31.0"
+VERSION = "1.31.1"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -2100,6 +2100,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 state["searching"] = state["searching"][:-1]
             elif isinstance(key, str) and key.isprintable():
                 state["searching"] += key
+            elif isinstance(key, int) and 32 <= key < 127:
+                state["searching"] += chr(key)
             return True
         if isinstance(key, str) and key in JAMO_KEYS:
             state["korean_input"] = True
