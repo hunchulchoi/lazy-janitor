@@ -1,0 +1,10 @@
+#!/bin/sh
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+CMD="/usr/bin/python3 $(printf '%q' "$DIR/Resources/lazy_janitor.py") --tui"
+# 터미널 창을 열어 TUI를 실행한다. 인자(--web 등)가 있으면 그대로 넘긴다.
+if [ "$#" -gt 0 ]; then
+  CMD="$CMD $(printf '%q ' "$@")"
+fi
+osascript \
+  -e "tell application \"Terminal\" to do script \"$CMD\"" \
+  -e 'tell application "Terminal" to activate'

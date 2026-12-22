@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lazy-janitor"
+version = "1.4.0"
+description = "Lazy Janitor — macOS 다운로드·휴지통·앱 정리 TUI"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+
+[project.scripts]
+lazy-janitor = "lazy_janitor:main"
+
+[tool.setuptools]
+py-modules = ["lazy_janitor"]

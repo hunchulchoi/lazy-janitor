@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+"""Lazy Janitor — 다운로드·휴지통·앱 정리 앱.
+
+- 다운로드: ~/Downloads 바로 아래 파일을 종류별 폴더(_정리/<종류>)로 옮긴다.
+  오래된 설치파일(dmg/pkg/.app 등)은 휴지통으로 보낸다.
+- 휴지통: 목록·용량을 보고, 오래된 것만 또는 전체를 비울 수 있다.
+- 앱: /Applications 앱을 크기순으로 보고 선택한 앱을 휴지통으로 보낸다.
+
+폴더(앱 번들 제외), 숨김 파일, 다운로드 중인 파일은 건드리지 않는다.
+이름이 겹치면 덮어쓰지 않고 (1), (2)를 붙인다.
+이동 기록을 남겨 마지막 이동을 되돌릴 수 있다(휴지통 비우기는 되돌릴 수 없다).
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+CATEGORIES = {
+    "문서": {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "hwp", "hwpx",
+             "txt", "md", "csv", "rtf", "odt", "pages", "numbers", "key", "epub"},
+    "이미지": {"png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "svg",
+               "bmp", "tiff", "tif", "ico", "psd", "ai", "sketch", "fig"},
+    "동영상": {"mp4", "mov", "mkv", "avi", "webm", "m4v", "wmv", "flv"},
+    "오디오": {"mp3", "wav", "m4a", "flac", "aac", "ogg", "aiff"},
+    "압축파일": {"zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar"},
+    "설치파일": {"dmg", "pkg", "iso", "app", "msi", "exe"},
+    "개발": {"py", "js", "ts", "tsx", "jsx", "java", "kt", "swift", "c", "cpp",
+             "h", "go", "rs", "rb", "php", "html", "css", "json", "xml",
+             "yml", "yaml", "toml", "sql", "sh", "ipynb", "jar", "war"},
+    "폰트": {"ttf", "otf", "woff", "woff2"},
+}
+EXT_TO_CATEGORY = {ext: cat for cat, exts in CATEGORIES.items() for ext in exts}
+PARTIAL_SUFFIXES = {".crdownload", ".download", ".part", ".partial", ".tmp"}
+DEST_ROOT_NAME = "_정리"
+APP_DIRS = [Path("/Applications"), Path.home() / "Applications"]
+HISTORY_PATH = (Path.home() / "Library" / "Application Support"
+                / "LazyJanitor" / "history.json")
+LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
+                       / "DownloadsOrganizer" / "history.json")
+
+
+def trash_dir_default() -> Path:
+    return Path.home() / ".Trash"
+
+
+def categorize(path: Path) -> str:
+    name = path.name.lower()
+    if name.endswith((".tar.gz", ".tar.bz2", ".tar.xz")):
+        return "압축파일"
+    return EXT_TO_CATEGORY.get(path.suffix.lower().lstrip("."), "기타")
+
+
+def path_size(path: Path) -> int:
+    """파일 또는 폴더 전체 크기. 심볼릭 링크는 따라가지 않는다."""
+    try:
+        if path.is_symlink() or path.is_file():
+            return path.lstat().st_size
+    except OSError:
+        return 0
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames
+                       if not os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def scan(root: Path, exclude_recent_days: int = 7, now: float = None,
+         trash_installer_days: int = 30):
+    """다운로드 정리 대상 목록. action은 "move" 또는 "trash"."""
+    now = time.time() if now is None else now
+    cutoff = now - exclude_recent_days * 86400
+    trash_cutoff = now - trash_installer_days * 86400
+    items = []
+    if not root.is_dir():
+        return items
+    for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if entry.name.startswith(".") or entry.name == DEST_ROOT_NAME:
+            continue
+        if entry.is_symlink():
+            continue
+        is_app_bundle = entry.is_dir() and entry.suffix.lower() == ".app"
+        if not entry.is_file() and not is_app_bundle:
+            continue
+        if entry.suffix.lower() in PARTIAL_SUFFIXES:
+            continue
+        try:
+            stat = entry.stat()
+        except OSError:
+            continue
+        if now - stat.st_mtime < 120:  # 다운로드 중일 수 있음
+            continue
+        if exclude_recent_days > 0 and stat.st_mtime > cutoff:
+            continue
+        category = categorize(entry)
+        action = "move"
+        if (category == "설치파일" and trash_installer_days > 0
+                and stat.st_mtime < trash_cutoff):
+            action = "trash"
+        items.append({
+            "path": entry,
+            "category": category,
+            "size": path_size(entry) if is_app_bundle else stat.st_size,
+            "mtime": stat.st_mtime,
+            "action": action,
+        })
+    return items
+
+
+def unique_dest(dest_dir: Path, name: str) -> Path:
+    dest = dest_dir / name
+    if not dest.exists():
+        return dest
+    stem, suffix = Path(name).stem, Path(name).suffix
+    lower = name.lower()
+    for double in (".tar.gz", ".tar.bz2", ".tar.xz"):
+        if lower.endswith(double):
+            stem, suffix = name[: -len(double)], name[-len(double):]
+            break
+    n = 1
+    while True:
+        candidate = dest_dir / f"{stem} ({n}){suffix}"
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
+def _migrate_legacy_history(history_path: Path):
+    if (history_path == HISTORY_PATH and not history_path.exists()
+            and LEGACY_HISTORY_PATH.exists()):
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(LEGACY_HISTORY_PATH, history_path)
+
+
+def record_history(moves, root_label: str, history_path: Path = HISTORY_PATH):
+    if not moves:
+        return
+    _migrate_legacy_history(history_path)
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    history = []
+    if history_path.exists():
+        try:
+            history = json.loads(history_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            history = []
+    history.append({
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "root": root_label,
+        "moves": moves,
+    })
+    history_path.write_text(
+        json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def move_items(pairs, root_label: str, history_path: Path = HISTORY_PATH):
+    """pairs: [(원본 Path, 목적지 폴더 Path)]. (이동 목록, 실패 목록) 반환."""
+    moved, failed = [], []
+    for src, dest_dir in pairs:
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = unique_dest(dest_dir, src.name)
+            shutil.move(str(src), str(dest))
+            moved.append({"from": str(src), "to": str(dest)})
+        except OSError as exc:
+            failed.append({"path": str(src), "error": str(exc)})
+    record_history(moved, root_label, history_path)
+    return moved, failed
+
+
+def apply_plan(root: Path, items, history_path: Path = HISTORY_PATH,
+               trash_dir: Path = None):
+    trash_dir = trash_dir_default() if trash_dir is None else trash_dir
+    pairs = [
+        (item["path"],
+         trash_dir if item.get("action") == "trash"
+         else root / DEST_ROOT_NAME / item["category"])
+        for item in items
+    ]
+    return move_items(pairs, str(root), history_path)
+
+
+def move_to_trash(paths, history_path: Path = HISTORY_PATH,
+                  trash_dir: Path = None):
+    trash_dir = trash_dir_default() if trash_dir is None else trash_dir
+    return move_items([(Path(p), trash_dir) for p in paths],
+                      "휴지통으로 이동", history_path)
+
+
+def undo_last(history_path: Path = HISTORY_PATH):
+    """마지막 이동을 되돌린다. (되돌린 수, 실패 목록) 반환."""
+    _migrate_legacy_history(history_path)
+    if not history_path.exists():
+        return 0, []
+    try:
+        history = json.loads(history_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0, []
+    if not history:
+        return 0, []
+    last = history.pop()
+    restored, failed = 0, []
+    for move in reversed(last["moves"]):
+        src, dest = Path(move["to"]), Path(move["from"])
+        try:
+            if not src.exists():
+                raise OSError("파일이 없습니다(휴지통을 비웠을 수 있음)")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            target = unique_dest(dest.parent, dest.name) if dest.exists() else dest
+            shutil.move(str(src), str(target))
+            restored += 1
+        except OSError as exc:
+            failed.append({"path": str(src), "error": str(exc)})
+    history_path.write_text(
+        json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+    return restored, failed
+
+
+# ---------------------------------------------------------------- 휴지통
+
+def list_trash(trash_dir: Path = None):
+    trash_dir = trash_dir_default() if trash_dir is None else trash_dir
+    items = []
+    if not trash_dir.is_dir():
+        return items
+    for entry in trash_dir.iterdir():
+        if entry.name.startswith("."):
+            continue
+        try:
+            mtime = entry.lstat().st_mtime
+        except OSError:
+            continue
+        items.append({"path": entry, "size": path_size(entry), "mtime": mtime})
+    return sorted(items, key=lambda i: i["size"], reverse=True)
+
+
+def empty_trash(trash_dir: Path = None, older_than_days: int = None,
+                now: float = None):
+    """휴지통을 영구 삭제한다. (삭제 수, 확보 용량, 실패 목록) 반환."""
+    trash_dir = trash_dir_default() if trash_dir is None else trash_dir
+    now = time.time() if now is None else now
+    cutoff = None if older_than_days is None else now - older_than_days * 86400
+    deleted, freed, failed = 0, 0, []
+    for item in list_trash(trash_dir):
+        if cutoff is not None and item["mtime"] >= cutoff:
+            continue
+        path = item["path"]
+        # 휴지통 바로 아래 항목만 삭제한다
+        if path.parent.resolve() != trash_dir.resolve():
+            continue
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            deleted += 1
+            freed += item["size"]
+        except OSError as exc:
+            failed.append({"path": str(path), "error": str(exc)})
+    return deleted, freed, failed
+
+
+# ---------------------------------------------------------------- 앱
+
+def list_apps(app_dirs=None):
+    """설치된 앱 목록을 크기순으로 돌려준다."""
+    apps = []
+    for base in (APP_DIRS if app_dirs is None else app_dirs):
+        if not base.is_dir():
+            continue
+        for entry in base.iterdir():
+            if entry.suffix.lower() != ".app" or entry.is_symlink():
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            apps.append({
+                "name": entry.stem,
+                "path": entry,
+                "size": path_size(entry),
+                "mtime": mtime,
+                "location": str(base),
+            })
+    return sorted(apps, key=lambda a: a["size"], reverse=True)
+
+
+def human_size(size: int) -> str:
+    size = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+
+
+# ---------------------------------------------------------------- 웹 UI
+# 맥 기본 파이썬의 tkinter가 최신 macOS에서 조용히 죽는 경우가 있어,
+# 로컬 서버를 띄우고 브라우저에서 여는 방식으로 화면을 제공한다.
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lazy Janitor</title>
+<style>
+  body { font-family: -apple-system, "Apple SD Gothic Neo", sans-serif;
+         margin: 0; background: #f5f5f7; color: #1d1d1f; }
+  header { padding: 20px 28px 0; display: flex; justify-content: space-between;
+           align-items: center; }
+  h1 { font-size: 22px; margin: 0; }
+  main { padding: 16px 28px 28px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+  .tabs button { border: 1px solid #d2d2d7; background: #fff; border-radius: 999px;
+                 padding: 7px 16px; font-size: 14px; cursor: pointer; }
+  .tabs button.active { background: #0071e3; color: #fff; border-color: #0071e3; }
+  .card { background: #fff; border-radius: 14px; padding: 18px 20px;
+          box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+  .summary { font-size: 14px; color: #424245; margin-bottom: 10px; }
+  .note { font-size: 12.5px; color: #86868b; margin-top: 4px; }
+  .options { display: flex; flex-wrap: wrap; gap: 14px; font-size: 14px;
+             margin: 10px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #eee; }
+  th { color: #86868b; font-weight: 600; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  .scroll { max-height: 46vh; overflow: auto; }
+  .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px;
+             align-items: center; }
+  .status { margin-right: auto; font-size: 13.5px; color: #424245; }
+  button.act { border: 1px solid #d2d2d7; background: #fff; border-radius: 8px;
+               padding: 8px 14px; font-size: 14px; cursor: pointer; }
+  button.primary { background: #0071e3; color: #fff; border-color: #0071e3; }
+  button.danger { color: #d70015; }
+  button:disabled { opacity: .45; cursor: default; }
+  .trash-tag { color: #d70015; font-weight: 600; }
+  .hidden { display: none; }
+</style></head><body>
+<header><h1>Lazy Janitor</h1>
+<button class="act" onclick="quitApp()">앱 종료</button></header>
+<main>
+  <div class="tabs">
+    <button id="tab-downloads" class="active" onclick="showTab('downloads')">다운로드 정리</button>
+    <button id="tab-trash" onclick="showTab('trash')">휴지통 관리</button>
+    <button id="tab-apps" onclick="showTab('apps')">앱 정리</button>
+  </div>
+
+  <section id="pane-downloads" class="card">
+    <div class="summary" id="dl-summary">불러오는 중...</div>
+    <div class="options">
+      <label><input type="checkbox" id="dl-recent" checked onchange="loadDownloads()"> 최근 7일 파일 제외</label>
+      <label><input type="checkbox" id="dl-trash-installers" checked onchange="loadDownloads()"> 30일 지난 설치파일은 휴지통으로</label>
+    </div>
+    <div class="options" id="dl-categories"></div>
+    <div class="scroll"><table><thead><tr>
+      <th>파일</th><th>종류</th><th class="num">크기</th><th>수정일</th><th>이동 위치</th>
+    </tr></thead><tbody id="dl-rows"></tbody></table></div>
+    <div class="actions">
+      <span class="status" id="dl-status"></span>
+      <button class="act" onclick="undo('dl-status', loadDownloads)">마지막 이동 되돌리기</button>
+      <button class="act" onclick="loadDownloads()">새로고침</button>
+      <button class="act primary" id="dl-apply" onclick="applyDownloads()">정리 실행</button>
+    </div>
+  </section>
+
+  <section id="pane-trash" class="card hidden">
+    <div class="summary" id="trash-summary">불러오는 중...</div>
+    <div class="note">날짜는 휴지통에 넣은 날이 아니라 파일 수정일 기준입니다.</div>
+    <div class="scroll"><table><thead><tr>
+      <th>이름</th><th class="num">크기</th><th>수정일</th><th class="num">지난 기간</th>
+    </tr></thead><tbody id="trash-rows"></tbody></table></div>
+    <div class="actions">
+      <span class="status" id="trash-status"></span>
+      <button class="act" onclick="loadTrash()">새로고침</button>
+      <button class="act danger" onclick="emptyTrash(30)">30일 지난 것만 비우기</button>
+      <button class="act danger" onclick="emptyTrash(null)">휴지통 전체 비우기</button>
+    </div>
+  </section>
+
+  <section id="pane-apps" class="card hidden">
+    <div class="summary" id="apps-summary">불러오는 중...</div>
+    <div class="note">앱을 휴지통으로 보내도 설정 파일은 남습니다. 휴지통을 비우기 전에는 되돌릴 수 있습니다.</div>
+    <div class="scroll"><table><thead><tr>
+      <th></th><th>앱</th><th class="num">크기</th><th>수정일</th><th>위치</th>
+    </tr></thead><tbody id="apps-rows"></tbody></table></div>
+    <div class="actions">
+      <span class="status" id="apps-status"></span>
+      <button class="act" onclick="undo('apps-status', loadApps)">마지막 이동 되돌리기</button>
+      <button class="act" onclick="loadApps()">새로고침</button>
+      <button class="act primary" onclick="trashApps()">선택한 앱 휴지통으로</button>
+    </div>
+  </section>
+</main>
+<script>
+const token = new URLSearchParams(location.search).get("token") || "";
+let dlItems = [], trashItems = [], appItems = [];
+const loaded = { trash: false, apps: false };
+
+async function api(path, body) {
+  const res = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: { "X-Token": token, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+const esc = s => s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function showTab(name) {
+  for (const t of ["downloads", "trash", "apps"]) {
+    document.getElementById("pane-" + t).classList.toggle("hidden", t !== name);
+    document.getElementById("tab-" + t).classList.toggle("active", t === name);
+  }
+  if (name === "trash" && !loaded.trash) loadTrash();
+  if (name === "apps" && !loaded.apps) loadApps();
+}
+
+async function loadDownloads() {
+  const recent = document.getElementById("dl-recent").checked ? 1 : 0;
+  const trashInst = document.getElementById("dl-trash-installers").checked ? 1 : 0;
+  const data = await api(`/api/downloads?recent=${recent}&trash_installers=${trashInst}`);
+  dlItems = data.items;
+  const counts = {};
+  for (const i of dlItems) counts[i.category] = (counts[i.category] || 0) + 1;
+  document.getElementById("dl-categories").innerHTML =
+    Object.keys(counts).sort().map(c =>
+      `<label><input type="checkbox" class="dl-cat" value="${esc(c)}" checked onchange="renderDownloads()"> ${esc(c)} ${counts[c]}</label>`
+    ).join("");
+  document.getElementById("dl-summary").dataset.root = data.root;
+  renderDownloads();
+}
+function dlSelected() {
+  const cats = new Set([...document.querySelectorAll(".dl-cat:checked")].map(e => e.value));
+  return dlItems.filter(i => cats.has(i.category));
+}
+function renderDownloads() {
+  const items = dlSelected();
+  document.getElementById("dl-rows").innerHTML = items.map(i => `<tr>
+    <td>${esc(i.name)}</td><td>${esc(i.category)}</td>
+    <td class="num">${i.size_label}</td><td>${i.modified}</td>
+    <td>${i.action === "trash" ? '<span class="trash-tag">휴지통</span>' : esc(i.dest)}</td></tr>`).join("");
+  const trashCount = items.filter(i => i.action === "trash").length;
+  const root = document.getElementById("dl-summary").dataset.root || "";
+  document.getElementById("dl-summary").textContent =
+    `${root} · 정리 대상 ${items.length}개` +
+    (trashCount ? ` · 휴지통행 ${trashCount}개` : "");
+  document.getElementById("dl-apply").disabled = items.length === 0;
+}
+async function applyDownloads() {
+  const items = dlSelected();
+  if (!items.length) return;
+  const trashCount = items.filter(i => i.action === "trash").length;
+  let msg = `파일 ${items.length}개를 종류별 폴더로 옮길까요?`;
+  if (trashCount) msg += `\\n이 중 오래된 설치파일 ${trashCount}개는 휴지통으로 갑니다.`;
+  msg += "\\n되돌리기로 원래대로 돌릴 수 있습니다.";
+  if (!confirm(msg)) return;
+  const cats = [...document.querySelectorAll(".dl-cat:checked")].map(e => e.value);
+  const r = await api("/api/downloads/apply", {
+    categories: cats,
+    recent: document.getElementById("dl-recent").checked,
+    trash_installers: document.getElementById("dl-trash-installers").checked,
+  });
+  document.getElementById("dl-status").textContent =
+    `${r.moved}개 정리 완료` + (r.failed ? `, ${r.failed}개 실패` : "");
+  loadDownloads();
+}
+
+async function loadTrash() {
+  loaded.trash = true;
+  const data = await api("/api/trash");
+  trashItems = data.items;
+  document.getElementById("trash-rows").innerHTML = trashItems.map(i => `<tr>
+    <td>${esc(i.name)}</td><td class="num">${i.size_label}</td>
+    <td>${i.modified}</td><td class="num">${i.age_days}일</td></tr>`).join("");
+  document.getElementById("trash-summary").textContent =
+    `휴지통 ${data.count}개 · ${data.total_label} · 30일 지난 것 ${data.old_count}개 (${data.old_label})`;
+}
+async function emptyTrash(days) {
+  const targets = days === null ? trashItems : trashItems.filter(i => i.age_days >= days);
+  if (!targets.length) {
+    document.getElementById("trash-status").textContent = "비울 항목이 없습니다";
+    return;
+  }
+  const label = days === null ? "휴지통 전체" : `수정일 ${days}일 지난 항목`;
+  if (!confirm(`${label} ${targets.length}개를 영구 삭제할까요?\\n되돌릴 수 없습니다.`)) return;
+  const r = await api("/api/trash/empty", { older_than_days: days });
+  document.getElementById("trash-status").textContent =
+    `${r.deleted}개 삭제, ${r.freed_label} 확보` + (r.failed ? `, ${r.failed}개 실패` : "");
+  loadTrash();
+}
+
+async function loadApps() {
+  loaded.apps = true;
+  document.getElementById("apps-summary").textContent = "앱 크기 계산 중...";
+  const data = await api("/api/apps");
+  appItems = data.items;
+  document.getElementById("apps-rows").innerHTML = appItems.map((a, idx) => `<tr>
+    <td><input type="checkbox" class="app-check" value="${idx}"></td>
+    <td>${esc(a.name)}</td><td class="num">${a.size_label}</td>
+    <td>${a.modified}</td><td>${esc(a.location)}</td></tr>`).join("");
+  document.getElementById("apps-summary").textContent =
+    `앱 ${data.count}개 · ${data.total_label} (크기순)`;
+}
+async function trashApps() {
+  const selected = [...document.querySelectorAll(".app-check:checked")]
+    .map(e => appItems[Number(e.value)]);
+  if (!selected.length) {
+    document.getElementById("apps-status").textContent = "앱을 먼저 선택하세요";
+    return;
+  }
+  const names = selected.slice(0, 10).map(a => `· ${a.name} (${a.size_label})`).join("\\n");
+  if (!confirm(`아래 앱 ${selected.length}개를 휴지통으로 보낼까요?\\n${names}\\n휴지통을 비우기 전에는 되돌릴 수 있습니다.`)) return;
+  const r = await api("/api/apps/trash", { paths: selected.map(a => a.path) });
+  document.getElementById("apps-status").textContent =
+    `${r.moved}개 휴지통으로 이동` + (r.failed ? `, ${r.failed}개 실패(권한이 필요할 수 있음)` : "");
+  loadApps();
+}
+
+async function undo(statusId, refresh) {
+  const r = await api("/api/undo", {});
+  document.getElementById(statusId).textContent =
+    (r.restored === 0 && !r.failed) ? "되돌릴 이동이 없습니다"
+    : `${r.restored}개 되돌림` + (r.failed ? `, ${r.failed}개 실패` : "");
+  refresh();
+}
+async function quitApp() {
+  await api("/api/quit", {});
+  document.body.innerHTML = "<main><div class='card'>앱을 종료했습니다. 이 탭을 닫아도 됩니다.</div></main>";
+}
+loadDownloads();
+</script></body></html>
+"""
+
+
+def _item_json(item):
+    return {
+        "name": item["path"].name,
+        "category": item.get("category", ""),
+        "size": item["size"],
+        "size_label": human_size(item["size"]),
+        "modified": datetime.fromtimestamp(item["mtime"]).strftime("%Y-%m-%d"),
+        "action": item.get("action", "move"),
+        "dest": f"{DEST_ROOT_NAME}/{item.get('category', '')}/",
+    }
+
+
+def make_handler(root, trash_dir, app_dirs, history_path, token, server_ref):
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, payload, status=200):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authorized(self, query):
+            return (self.headers.get("X-Token") == token
+                    or query.get("token", [""])[0] == token)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            query = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/":
+                if not self._authorized(query):
+                    self.send_error(403)
+                    return
+                body = HTML_PAGE.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if not self._authorized(query):
+                self._send_json({"error": "unauthorized"}, 403)
+                return
+            if parsed.path == "/api/downloads":
+                recent = query.get("recent", ["1"])[0] == "1"
+                trash_inst = query.get("trash_installers", ["1"])[0] == "1"
+                items = scan(root, exclude_recent_days=7 if recent else 0,
+                             trash_installer_days=30 if trash_inst else 0)
+                self._send_json({"root": str(root),
+                                 "items": [_item_json(i) for i in items]})
+            elif parsed.path == "/api/trash":
+                items = list_trash(trash_dir)
+                now = time.time()
+                old = [i for i in items if now - i["mtime"] >= 30 * 86400]
+                self._send_json({
+                    "count": len(items),
+                    "total_label": human_size(sum(i["size"] for i in items)),
+                    "old_count": len(old),
+                    "old_label": human_size(sum(i["size"] for i in old)),
+                    "items": [{
+                        "name": i["path"].name,
+                        "size_label": human_size(i["size"]),
+                        "modified": datetime.fromtimestamp(
+                            i["mtime"]).strftime("%Y-%m-%d"),
+                        "age_days": int((now - i["mtime"]) // 86400),
+                    } for i in items],
+                })
+            elif parsed.path == "/api/apps":
+                apps = list_apps(app_dirs)
+                self._send_json({
+                    "count": len(apps),
+                    "total_label": human_size(sum(a["size"] for a in apps)),
+                    "items": [{
+                        "name": a["name"],
+                        "path": str(a["path"]),
+                        "size_label": human_size(a["size"]),
+                        "modified": datetime.fromtimestamp(
+                            a["mtime"]).strftime("%Y-%m-%d"),
+                        "location": a["location"],
+                    } for a in apps],
+                })
+            else:
+                self._send_json({"error": "not found"}, 404)
+
+        def do_POST(self):
+            parsed = urllib.parse.urlparse(self.path)
+            query = urllib.parse.parse_qs(parsed.query)
+            if not self._authorized(query):
+                self._send_json({"error": "unauthorized"}, 403)
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                payload = json.loads(self.rfile.read(length) or b"{}")
+            except ValueError:
+                payload = {}
+            if parsed.path == "/api/downloads/apply":
+                items = scan(
+                    root,
+                    exclude_recent_days=7 if payload.get("recent", True) else 0,
+                    trash_installer_days=(
+                        30 if payload.get("trash_installers", True) else 0))
+                categories = set(payload.get("categories") or [])
+                items = [i for i in items if i["category"] in categories]
+                moved, failed = apply_plan(root, items,
+                                           history_path=history_path,
+                                           trash_dir=trash_dir)
+                self._send_json({"moved": len(moved), "failed": len(failed)})
+            elif parsed.path == "/api/trash/empty":
+                deleted, freed, failed = empty_trash(
+                    trash_dir,
+                    older_than_days=payload.get("older_than_days"))
+                self._send_json({"deleted": deleted,
+                                 "freed_label": human_size(freed),
+                                 "failed": len(failed)})
+            elif parsed.path == "/api/apps/trash":
+                allowed_bases = [base.resolve() for base in app_dirs]
+                paths = []
+                for raw in payload.get("paths") or []:
+                    candidate = Path(raw)
+                    if (candidate.suffix.lower() == ".app"
+                            and candidate.parent.resolve() in allowed_bases):
+                        paths.append(candidate)
+                moved, failed = move_to_trash(paths,
+                                              history_path=history_path,
+                                              trash_dir=trash_dir)
+                self._send_json({"moved": len(moved), "failed": len(failed)})
+            elif parsed.path == "/api/undo":
+                restored, failed = undo_last(history_path=history_path)
+                self._send_json({"restored": restored, "failed": len(failed)})
+            elif parsed.path == "/api/quit":
+                self._send_json({"ok": True})
+                import threading
+                threading.Thread(target=server_ref[0].shutdown,
+                                 daemon=True).start()
+            else:
+                self._send_json({"error": "not found"}, 404)
+
+    return Handler
+
+
+def run_web(root: Path, trash_dir: Path = None, app_dirs=None,
+            history_path: Path = HISTORY_PATH, open_browser: bool = True):
+    import secrets
+    import webbrowser
+    from http.server import ThreadingHTTPServer
+
+    trash_dir = trash_dir_default() if trash_dir is None else trash_dir
+    app_dirs = APP_DIRS if app_dirs is None else app_dirs
+    token = secrets.token_urlsafe(24)
+    server_ref = [None]
+    handler = make_handler(root, trash_dir, app_dirs, history_path, token,
+                           server_ref)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server_ref[0] = server
+    url = f"http://127.0.0.1:{server.server_address[1]}/?token={token}"
+    print(f"Lazy Janitor: {url}", flush=True)
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return server
+
+
+
+# ---------------------------------------------------------------- TUI
+
+def _display_width(text: str) -> int:
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1
+               for ch in text)
+
+
+def _pad(text: str, width: int) -> str:
+    text = str(text)
+    while _display_width(text) > width:
+        text = text[:-1]
+    return text + " " * (width - _display_width(text))
+
+
+def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
+            history_path: Path = HISTORY_PATH):
+    import curses
+
+    trash_dir = trash_dir_default() if trash_dir is None else trash_dir
+    app_dirs = APP_DIRS if app_dirs is None else app_dirs
+
+    state = {
+        "tab": 0,  # 0 다운로드, 1 휴지통, 2 앱
+        "cursor": [0, 0, 0],
+        "status": "",
+        "confirm": None,  # (메시지, 실행 함수)
+        "dl_recent": True,
+        "dl_trash_installers": True,
+        "dl_disabled_categories": set(),
+        "dl_items": [],
+        "trash_items": None,
+        "apps": None,
+        "app_selected": set(),
+    }
+
+    def dl_visible():
+        return [i for i in state["dl_items"]
+                if i["category"] not in state["dl_disabled_categories"]]
+
+    def refresh_downloads():
+        state["dl_items"] = scan(
+            root,
+            exclude_recent_days=7 if state["dl_recent"] else 0,
+            trash_installer_days=30 if state["dl_trash_installers"] else 0)
+        state["cursor"][0] = min(state["cursor"][0],
+                                 max(0, len(dl_visible()) - 1))
+
+    def refresh_trash():
+        state["trash_items"] = list_trash(trash_dir)
+        state["cursor"][1] = min(state["cursor"][1],
+                                 max(0, len(state["trash_items"]) - 1))
+
+    def refresh_apps():
+        state["apps"] = list_apps(app_dirs)
+        state["app_selected"] = set()
+        state["cursor"][2] = min(state["cursor"][2],
+                                 max(0, len(state["apps"]) - 1))
+
+    refresh_downloads()
+
+    def current_list():
+        if state["tab"] == 0:
+            return dl_visible()
+        if state["tab"] == 1:
+            return state["trash_items"] or []
+        return state["apps"] or []
+
+    def do_undo():
+        restored, failed = undo_last(history_path=history_path)
+        state["status"] = (
+            "되돌릴 이동이 없습니다" if restored == 0 and not failed
+            else f"{restored}개 되돌림"
+                 + (f", {len(failed)}개 실패" if failed else ""))
+        refresh_downloads()
+        if state["trash_items"] is not None:
+            refresh_trash()
+        if state["apps"] is not None:
+            refresh_apps()
+
+    def confirm(message, action):
+        state["confirm"] = (message, action)
+
+    def handle_key(key):
+        """종료하면 False."""
+        if state["confirm"] is not None:
+            message, action = state["confirm"]
+            state["confirm"] = None
+            if key in (ord("y"), ord("Y")):
+                action()
+            else:
+                state["status"] = "취소했습니다"
+            return True
+
+        tab = state["tab"]
+        items = current_list()
+        cursor = state["cursor"][tab]
+
+        if key in (ord("q"), 27):
+            return False
+        if key == 9 or key == curses.KEY_RIGHT:  # Tab / →
+            state["tab"] = (tab + 1) % 3
+        elif key == curses.KEY_BTAB or key == curses.KEY_LEFT:
+            state["tab"] = (tab - 1) % 3
+        elif key in (ord("1"), ord("2"), ord("3")):
+            state["tab"] = key - ord("1")
+        elif key in (curses.KEY_DOWN, ord("j")):
+            state["cursor"][tab] = min(cursor + 1, max(0, len(items) - 1))
+        elif key in (curses.KEY_UP, ord("k")):
+            state["cursor"][tab] = max(cursor - 1, 0)
+        elif key == curses.KEY_NPAGE:
+            state["cursor"][tab] = min(cursor + 10, max(0, len(items) - 1))
+        elif key == curses.KEY_PPAGE:
+            state["cursor"][tab] = max(cursor - 10, 0)
+        elif key == ord("g"):
+            if tab == 0:
+                refresh_downloads()
+            elif tab == 1:
+                refresh_trash()
+            else:
+                refresh_apps()
+            state["status"] = "새로고침했습니다"
+        elif key == ord("u") and tab in (0, 2):
+            do_undo()
+        elif tab == 0:
+            if key == ord("r"):
+                state["dl_recent"] = not state["dl_recent"]
+                refresh_downloads()
+            elif key == ord("t"):
+                state["dl_trash_installers"] = not state["dl_trash_installers"]
+                refresh_downloads()
+            elif key == ord(" ") and items:
+                category = items[cursor]["category"]
+                # 종류 전체를 끄면 목록에서 사라지므로, 다시 켜는 건
+                # 꺼진 종류 표시줄에서 같은 키를 눌러야 한다. 대신 여기서는
+                # 선택한 종류만 남기는 토글로 동작한다.
+                if state["dl_disabled_categories"]:
+                    state["dl_disabled_categories"] = set()
+                else:
+                    all_categories = {i["category"]
+                                      for i in state["dl_items"]}
+                    state["dl_disabled_categories"] = (
+                        all_categories - {category})
+                state["cursor"][0] = 0
+            elif key in (ord("a"), 10, 13) and items:
+                trash_count = sum(1 for i in items
+                                  if i["action"] == "trash")
+                message = f"파일 {len(items)}개를 종류별 폴더로 옮길까요?"
+                if trash_count:
+                    message += (f" 이 중 오래된 설치파일 {trash_count}개는 "
+                                "휴지통으로 갑니다.")
+
+                def apply_downloads(items=items):
+                    moved, failed = apply_plan(
+                        root, items, history_path=history_path,
+                        trash_dir=trash_dir)
+                    state["status"] = (
+                        f"{len(moved)}개 정리 완료"
+                        + (f", {len(failed)}개 실패" if failed else ""))
+                    refresh_downloads()
+                confirm(message, apply_downloads)
+        elif tab == 1:
+            if key == ord("e"):
+                old = [i for i in items
+                       if time.time() - i["mtime"] >= 30 * 86400]
+                if not old:
+                    state["status"] = "30일 지난 항목이 없습니다"
+                else:
+                    def empty_old():
+                        deleted, freed, failed = empty_trash(
+                            trash_dir, older_than_days=30)
+                        state["status"] = (
+                            f"{deleted}개 삭제, {human_size(freed)} 확보"
+                            + (f", {len(failed)}개 실패" if failed else ""))
+                        refresh_trash()
+                    confirm(
+                        f"수정일 30일 지난 항목 {len(old)}개"
+                        f"({human_size(sum(i['size'] for i in old))})를 "
+                        "영구 삭제할까요? 되돌릴 수 없습니다.", empty_old)
+            elif key == ord("E"):
+                if not items:
+                    state["status"] = "휴지통이 비어 있습니다"
+                else:
+                    def empty_all():
+                        deleted, freed, failed = empty_trash(trash_dir)
+                        state["status"] = (
+                            f"{deleted}개 삭제, {human_size(freed)} 확보"
+                            + (f", {len(failed)}개 실패" if failed else ""))
+                        refresh_trash()
+                    confirm(
+                        f"휴지통 전체 {len(items)}개"
+                        f"({human_size(sum(i['size'] for i in items))})를 "
+                        "영구 삭제할까요? 되돌릴 수 없습니다.", empty_all)
+        elif tab == 2:
+            if key == ord(" ") and items:
+                path = str(items[cursor]["path"])
+                if path in state["app_selected"]:
+                    state["app_selected"].discard(path)
+                else:
+                    state["app_selected"].add(path)
+                state["cursor"][2] = min(cursor + 1, len(items) - 1)
+            elif key in (ord("a"), 10, 13):
+                selected = [a for a in items
+                            if str(a["path"]) in state["app_selected"]]
+                if not selected:
+                    state["status"] = "스페이스로 앱을 먼저 선택하세요"
+                else:
+                    names = ", ".join(a["name"] for a in selected[:5])
+                    if len(selected) > 5:
+                        names += f" 외 {len(selected) - 5}개"
+
+                    def trash_apps(selected=selected):
+                        moved, failed = move_to_trash(
+                            [a["path"] for a in selected],
+                            history_path=history_path, trash_dir=trash_dir)
+                        state["status"] = (
+                            f"{len(moved)}개 휴지통으로 이동"
+                            + (f", {len(failed)}개 실패"
+                               "(권한이 필요할 수 있음)" if failed else ""))
+                        refresh_apps()
+                    confirm(
+                        f"앱 {len(selected)}개({names})를 휴지통으로 "
+                        "보낼까요? 설정 파일은 남고, 휴지통을 비우기 전에는 "
+                        "되돌릴 수 있습니다.", trash_apps)
+        # 탭을 처음 열면 목록을 불러온다
+        if state["tab"] == 1 and state["trash_items"] is None:
+            refresh_trash()
+        if state["tab"] == 2 and state["apps"] is None:
+            refresh_apps()
+        return True
+
+    def draw(stdscr):
+        curses.curs_set(0)
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            curses.init_pair(2, curses.COLOR_RED, -1)
+            curses.init_pair(3, curses.COLOR_CYAN, -1)
+        except curses.error:
+            pass
+        while True:
+            stdscr.erase()
+            height, width = stdscr.getmaxyx()
+            tab = state["tab"]
+            items = current_list()
+            cursor = state["cursor"][tab]
+
+            def put(row, text, attr=0):
+                if 0 <= row < height:
+                    try:
+                        stdscr.addstr(row, 0, _pad(text, width - 1), attr)
+                    except curses.error:
+                        pass
+
+            titles = ["1 다운로드 정리", "2 휴지통 관리", "3 앱 정리"]
+            header = "  ".join(
+                f"[{t}]" if i == tab else f" {t} "
+                for i, t in enumerate(titles))
+            put(0, "Lazy Janitor — 다운로드·휴지통·앱 정리", curses.A_BOLD)
+            put(1, header, curses.color_pair(3))
+
+            if tab == 0:
+                trash_count = sum(1 for i in items if i["action"] == "trash")
+                put(2, f"{root} · 정리 대상 {len(items)}개 · "
+                       f"{human_size(sum(i['size'] for i in items))}"
+                       + (f" · 휴지통행 {trash_count}개" if trash_count else ""))
+                put(3, f"[{'x' if state['dl_recent'] else ' '}] 최근 7일 제외(r)  "
+                       f"[{'x' if state['dl_trash_installers'] else ' '}] "
+                       "30일 지난 설치파일은 휴지통으로(t)"
+                       + ("  · 종류 필터 켜짐(스페이스로 해제)"
+                          if state["dl_disabled_categories"] else ""))
+                rows = [
+                    (f"{i['path'].name}  [{i['category']}]  "
+                     f"{human_size(i['size'])}  "
+                     f"{datetime.fromtimestamp(i['mtime']).strftime('%Y-%m-%d')}  "
+                     f"-> {'휴지통' if i['action'] == 'trash' else DEST_ROOT_NAME + '/' + i['category'] + '/'}",
+                     i["action"] == "trash")
+                    for i in items]
+                footer = ("↑↓/jk 이동 · 스페이스 종류만 보기 · a/Enter 정리 실행 · "
+                          "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
+            elif tab == 1:
+                now = time.time()
+                old = [i for i in items if now - i["mtime"] >= 30 * 86400]
+                put(2, f"휴지통 {len(items)}개 · "
+                       f"{human_size(sum(i['size'] for i in items))} · "
+                       f"30일 지난 것 {len(old)}개 "
+                       f"({human_size(sum(i['size'] for i in old))})")
+                put(3, "날짜는 휴지통에 넣은 날이 아니라 파일 수정일 기준입니다.")
+                rows = [
+                    (f"{i['path'].name}  {human_size(i['size'])}  "
+                     f"{datetime.fromtimestamp(i['mtime']).strftime('%Y-%m-%d')}  "
+                     f"{int((now - i['mtime']) // 86400)}일 지남", False)
+                    for i in items]
+                footer = ("↑↓/jk 이동 · e 30일 지난 것만 비우기 · E 전체 비우기 · "
+                          "g 새로고침 · Tab 탭 이동 · q 종료")
+            else:
+                put(2, f"앱 {len(items)}개 · "
+                       f"{human_size(sum(a['size'] for a in items))} (크기순) · "
+                       f"선택 {len(state['app_selected'])}개")
+                put(3, "앱을 휴지통으로 보내도 설정 파일은 남습니다.")
+                rows = [
+                    (f"[{'x' if str(a['path']) in state['app_selected'] else ' '}] "
+                     f"{a['name']}  {human_size(a['size'])}  "
+                     f"{datetime.fromtimestamp(a['mtime']).strftime('%Y-%m-%d')}  "
+                     f"{a['location']}", False)
+                    for a in items]
+                footer = ("↑↓/jk 이동 · 스페이스 선택 · a/Enter 선택한 앱 휴지통으로 · "
+                          "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
+
+            list_top, list_bottom = 5, height - 3
+            visible = max(1, list_bottom - list_top)
+            start = 0
+            if cursor >= visible:
+                start = cursor - visible + 1
+            if not rows:
+                put(list_top, "  (항목 없음)")
+            for offset, (text, is_trash) in enumerate(
+                    rows[start:start + visible]):
+                index = start + offset
+                attr = curses.color_pair(1) if index == cursor else 0
+                if is_trash and index != cursor:
+                    attr = curses.color_pair(2)
+                marker = "> " if index == cursor else "  "
+                put(list_top + offset, marker + text, attr)
+
+            if state["confirm"] is not None:
+                put(height - 2, state["confirm"][0] + "  [y/N]",
+                    curses.A_BOLD)
+            elif state["status"]:
+                put(height - 2, state["status"])
+            put(height - 1, footer, curses.A_DIM)
+            stdscr.refresh()
+
+            key = stdscr.getch()
+            if not handle_key(key):
+                break
+
+    curses.wrapper(draw)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Lazy Janitor — 다운로드·휴지통·앱 정리")
+    parser.add_argument("--root", default=str(Path.home() / "Downloads"))
+    parser.add_argument("--recent-days", type=int, default=7)
+    parser.add_argument("--trash-installer-days", type=int, default=30)
+    parser.add_argument("--dry-run", action="store_true", help="미리보기만 출력")
+    parser.add_argument("--apply", action="store_true", help="화면 없이 바로 정리")
+    parser.add_argument("--undo", action="store_true", help="마지막 이동 되돌리기")
+    parser.add_argument("--tui", action="store_true", help="터미널 UI (기본값)")
+    parser.add_argument("--web", action="store_true", help="브라우저 UI")
+    parser.add_argument("--trash-dir", default=None)
+    parser.add_argument("--app-dir", action="append", default=None)
+    args = parser.parse_args(argv)
+    root = Path(args.root).expanduser()
+
+    if args.undo:
+        restored, failed = undo_last()
+        print(f"{restored}개 되돌림, {len(failed)}개 실패")
+        return 0
+    if args.dry_run or args.apply:
+        items = scan(root, exclude_recent_days=args.recent_days,
+                     trash_installer_days=args.trash_installer_days)
+        for item in items:
+            dest = ("휴지통" if item["action"] == "trash"
+                    else f"{DEST_ROOT_NAME}/{item['category']}/")
+            print(f"{item['path'].name} -> {dest}")
+        print(f"대상 {len(items)}개")
+        if args.apply and items:
+            moved, failed = apply_plan(root, items)
+            print(f"{len(moved)}개 정리 완료, {len(failed)}개 실패")
+        return 0
+    trash_dir = Path(args.trash_dir).expanduser() if args.trash_dir else None
+    app_dirs = ([Path(p).expanduser() for p in args.app_dir]
+                if args.app_dir else None)
+    if args.web:
+        run_web(root, trash_dir=trash_dir, app_dirs=app_dirs)
+    else:
+        run_tui(root, trash_dir=trash_dir, app_dirs=app_dirs)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
