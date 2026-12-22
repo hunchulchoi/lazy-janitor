@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.16.0"
+VERSION = "1.16.1"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -1329,6 +1329,10 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             elif key in (ord("y"), ord("Y")):
                 state["confirm"] = None
                 pending["action"]()
+                # 삭제·이동이 끝나면 필터를 꺼서 전체 목록으로 돌아간다
+                state["filter"][state["tab"]] = ""
+                state["dl_disabled_categories"] = set()
+                state["cursor"][state["tab"]] = 0
             else:
                 state["confirm"] = None
                 state["status"] = "취소했습니다"
