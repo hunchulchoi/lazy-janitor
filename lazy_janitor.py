@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.27.0"
+VERSION = "1.28.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -1821,6 +1821,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 if key == 27:
                     state["notice"] = None
                 return True
+            if notice["action"] == "quit":
+                state["notice"] = None
+                return key not in (ord("y"), ord("q"), 10, 13)
             if notice["action"] == "update" and key == ord("y"):
                 state["notice"] = None
                 state["update_requested"] = True
@@ -1893,14 +1896,23 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         cursor = state["cursor"][tab]
 
         if key == ord("q"):
-            return False
+
+            state["notice"] = {
+                "title": "종료",
+                "message": "Lazy Janitor를 종료할까요?",
+                "hint": "[y] 종료    [n/Esc] 취소", "action": "quit"}
+            return True
         if key == 27:  # Esc: 검색 해제, 없으면 종료
             if state["filter"][tab]:
                 state["filter"][tab] = ""
                 state["cursor"][tab] = 0
                 state["status"] = "검색 해제"
                 return True
-            return False
+            state["notice"] = {
+                "title": "종료",
+                "message": "Lazy Janitor를 종료할까요?",
+                "hint": "[y] 종료    [n/Esc] 취소", "action": "quit"}
+            return True
         if key == ord("o"):
             subprocess.run(
                 ["open", "x-apple.systempreferences:"
