@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.23.0"
+VERSION = "1.23.1"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -68,7 +68,8 @@ def check_for_update(fetcher=None):
         return None
     try:
         if fetcher is None:
-            with urllib.request.urlopen(UPDATE_CHECK_URL, timeout=2) as resp:
+            url = f"{UPDATE_CHECK_URL}?t={int(time.time())}"
+            with urllib.request.urlopen(url, timeout=5) as resp:
                 text = resp.read().decode("utf-8", "replace")
         else:
             text = fetcher()
@@ -1494,10 +1495,15 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "searching": None,       # 검색 입력 중이면 버퍼 문자열
     }
 
-    def _check_update_async():
+    def _check_update_async(notify=False):
         latest = check_for_update()
         if latest:
             state["update"] = latest
+            if notify:
+                state["status"] = (f"새 버전 {latest} 있음 — "
+                                   "U를 다시 눌러 업데이트하세요")
+        elif notify:
+            state["status"] = "최신 버전입니다"
 
     threading.Thread(target=_check_update_async, daemon=True).start()
 
@@ -1804,7 +1810,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 state["update_requested"] = True
                 return False
             state["status"] = "새 버전 확인 중..."
-            threading.Thread(target=_check_update_async,
+            threading.Thread(target=_check_update_async, args=(True,),
                              daemon=True).start()
         elif key == ord("u") and tab in (0, 2):
             do_undo()
