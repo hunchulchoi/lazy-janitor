@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.30.0"
+VERSION = "1.31.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -1786,6 +1786,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "analysis_selected": set(),
         "detail": None,  # 분석 상세 보기 후보
         "notice": None,  # 안내 모달
+        "update_gate": True,  # 시작 시 버전 확인 전 분석 보류
         "app_selected": set(),
         "update": None,
         "update_requested": False,
@@ -1794,11 +1795,11 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "searching": None,       # 검색 입력 중이면 버퍼 문자열
     }
 
-    def _check_update_async(notify=False):
+    def _check_update_async(notify=False, initial=False):
         latest = check_for_update()
         if latest:
             state["update"] = latest
-            if notify:
+            if notify or initial:
                 state["notice"] = {
                     "title": "새 버전 있음",
                     "message": f"새 버전 {latest}가 있습니다. "
@@ -1810,8 +1811,10 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 "title": "버전 확인",
                 "message": f"최신 버전입니다 ({VERSION})",
                 "hint": "[아무 키] 닫기", "action": None}
-
-    threading.Thread(target=_check_update_async, daemon=True).start()
+        elif initial:
+            state["notice"] = None
+            state["update_gate"] = False
+            refresh_analysis()
 
     def dl_visible():
         return [i for i in state["dl_items"]
@@ -1937,7 +1940,17 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
     refresh_downloads()
     refresh_apps()  # 앱 탭을 열 때 기다리지 않게 미리 로딩
-    refresh_analysis()
+    # 새 버전이 있으면 분석 대신 업데이트 모달을 먼저 띄운다
+    if os.environ.get("LAZY_JANITOR_NO_UPDATE_CHECK"):
+        state["update_gate"] = False
+        refresh_analysis()
+    else:
+        state["notice"] = {
+        "title": "버전 확인",
+        "message": "새 버전을 확인 중입니다...",
+            "hint": "[Esc] 건너뛰기", "action": "checking"}
+        threading.Thread(target=_check_update_async,
+                         kwargs={"initial": True}, daemon=True).start()
 
     def current_list():
         tab = state["tab"]
@@ -2116,6 +2129,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             if notice["action"] == "checking":
                 if key == 27:
                     state["notice"] = None
+                    if state["update_gate"]:
+                        state["update_gate"] = False
+                        refresh_analysis()
                 return True
             if notice["action"] == "quit":
                 state["notice"] = None
@@ -2133,6 +2149,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 state["update_requested"] = True
                 return False
             state["notice"] = None
+            if state["update_gate"]:
+                state["update_gate"] = False
+                refresh_analysis()
             return True
         if state["detail"] is not None:
             detail = state["detail"]
@@ -2719,7 +2738,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             refresh_docker()
         if state["tab"] == 5 and state["cache_items"] is None:
             refresh_caches()
-        if state["tab"] == 6 and state["analysis_items"] is None:
+        if state["tab"] == 6 and state["analysis_items"] is None \
+                and not state["update_gate"]:
             refresh_analysis()
         return True
 
