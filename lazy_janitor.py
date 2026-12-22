@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.24.0"
+VERSION = "1.25.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -749,7 +749,10 @@ def analyze_cleanup(root, trash_dir):
         candidates.append({
             "name": "휴지통 30일 지난 항목", "kind": "trash_old",
             "size": sum(i["size"] for i in old_trash),
-            "detail": f"{len(old_trash)}개 영구 삭제", "paths": []})
+            "detail": f"{len(old_trash)}개 영구 삭제", "paths": [],
+            "items": [(display_name(i["path"].name), i["size"],
+                       datetime.fromtimestamp(i["mtime"])
+                       .strftime("%Y-%m-%d")) for i in old_trash]})
     # 다운로드 오래된 설치파일
     try:
         installers = [i for i in scan(root, exclude_recent_days=0)
@@ -761,7 +764,10 @@ def analyze_cleanup(root, trash_dir):
             "name": "다운로드 오래된 설치파일", "kind": "old_installers",
             "size": sum(i["size"] for i in installers),
             "detail": f"{len(installers)}개 휴지통으로",
-            "paths": [str(i["path"]) for i in installers]})
+            "paths": [str(i["path"]) for i in installers],
+            "items": [(display_name(i["path"].name), i["size"],
+                       datetime.fromtimestamp(i["mtime"])
+                       .strftime("%Y-%m-%d")) for i in installers]})
     # 개발 캐시
     home = Path.home()
     dev_cache_paths = [
@@ -788,7 +794,10 @@ def analyze_cleanup(root, trash_dir):
             "size": sum(s for _, s in dev_caches),
             "detail": f"{len(dev_caches)}곳 ({names}"
                       + (" 등)" if len(dev_caches) > 3 else ")"),
-            "paths": [str(pth) for pth, _ in dev_caches]})
+            "paths": [str(pth) for pth, _ in dev_caches],
+            "items": [(str(pth).replace(str(home), "~"), s, "")
+                      for pth, s in sorted(dev_caches,
+                                           key=lambda x: -x[1])]})
     # Maven 로컬 저장소 (다시 받아야 해서 기본 선택 안 함)
     m2 = home / ".m2" / "repository"
     if m2.is_dir():
@@ -797,7 +806,8 @@ def analyze_cleanup(root, trash_dir):
             candidates.append({
                 "name": "Maven 로컬 저장소", "kind": "cache_paths",
                 "size": size, "detail": "~/.m2/repository (다시 받음)",
-                "paths": [str(m2)], "preselect": False})
+                "paths": [str(m2)], "preselect": False,
+                "items": [("~/.m2/repository", size, "다시 받음")]})
     dev_path_set = {str(pth) for pth, _ in dev_caches}
     # 큰 캐시 (200MB 이상, 개발 캐시와 겹치는 건 제외)
     big_caches = [i for i in list_caches()
@@ -808,7 +818,9 @@ def analyze_cleanup(root, trash_dir):
             "name": "큰 캐시 폴더", "kind": "cache_paths",
             "size": sum(i["size"] for i in big_caches),
             "detail": f"{len(big_caches)}개 영구 삭제",
-            "paths": [str(i["path"]) for i in big_caches]})
+            "paths": [str(i["path"]) for i in big_caches],
+            "items": [(i["name"], i["size"], i["location"])
+                      for i in big_caches]})
     # Xcode DerivedData
     derived = (Path.home() / "Library" / "Developer" / "Xcode"
                / "DerivedData")
@@ -818,24 +830,32 @@ def analyze_cleanup(root, trash_dir):
             candidates.append({
                 "name": "Xcode DerivedData", "kind": "cache_paths",
                 "size": size, "detail": "빌드 캐시 영구 삭제",
-                "paths": [str(derived)]})
+                "paths": [str(derived)],
+                "items": [("~/Library/Developer/Xcode/DerivedData",
+                           size, "")]})
     # 도커 prune 가능 용량
     try:
         df = subprocess.run(
             ["docker", "system", "df", "--format", "{{json .}}"],
             capture_output=True, text=True, timeout=15)
         reclaim = 0
+        docker_items = []
         if df.returncode == 0:
             for line in df.stdout.splitlines():
                 d = json.loads(line)
-                reclaim += _parse_docker_size(
+                size = _parse_docker_size(
                     str(d.get("Reclaimable", "")).split(" ")[0])
+                reclaim += size
+                if size > 0:
+                    docker_items.append(
+                        (str(d.get("Type", "")), size,
+                         str(d.get("Reclaimable", ""))))
         if reclaim > 0:
             candidates.append({
                 "name": "도커 prune", "kind": "docker_prune",
                 "size": reclaim,
                 "detail": "이름 없는 이미지·안 쓰는 볼륨·빌드 캐시",
-                "paths": []})
+                "paths": [], "items": docker_items})
     except Exception:
         pass
     # 오래 안 쓴 앱 (안내용)
@@ -850,7 +870,10 @@ def analyze_cleanup(root, trash_dir):
             "name": "180일 넘게 안 쓴 앱", "kind": "unused_apps",
             "size": sum(a["size"] for a in unused),
             "detail": f"{len(unused)}개 — 앱 탭에서 확인",
-            "paths": []})
+            "paths": [],
+            "items": [(a["name"], a["size"],
+                       datetime.fromtimestamp(a["last_used"])
+                       .strftime("%Y-%m-%d")) for a in unused]})
     return sorted(candidates, key=lambda c: -c["size"])
 
 
@@ -1487,6 +1510,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "cache_selected": set(),
         "analysis_items": None, "analysis_loading": False,
         "analysis_selected": set(),
+        "detail": None,  # 분석 상세 보기 후보
         "app_selected": set(),
         "update": None,
         "update_requested": False,
@@ -1731,6 +1755,27 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 state["status"] = "취소했습니다"
             return True
 
+        if state["detail"] is not None:
+            detail = state["detail"]
+            if key in (27, ord("q")):
+                state["detail"] = None
+            elif key in (ord("j"), 258):
+                detail["scroll"] += 1
+            elif key in (ord("k"), 259):
+                detail["scroll"] = max(0, detail["scroll"] - 1)
+            elif key == 338:
+                detail["scroll"] += 10
+            elif key == 339:
+                detail["scroll"] = max(0, detail["scroll"] - 10)
+            elif key == ord(" ") and detail["kind"] != "unused_apps":
+                if detail["name"] in state["analysis_selected"]:
+                    state["analysis_selected"].discard(detail["name"])
+                else:
+                    state["analysis_selected"].add(detail["name"])
+            elif key == ord("c"):
+                state["detail"] = None
+                return _handle_key(ord("c"))
+            return True
         if state["busy"]:
             state["status"] = "⏳ 작업 중입니다. 잠시만 기다려주세요"
             return True
@@ -2234,6 +2279,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         state["analysis_selected"].add(name)
                     state["cursor"][6] = min(cursor + 1, len(items) - 1)
             elif key in (10, 13) and items:
+                state["detail"] = dict(items[cursor], scroll=0)
+            elif key == ord("c") and items:
                 targets = [c for c in items
                            if c["name"] in state["analysis_selected"]]
                 if not targets:
@@ -2544,8 +2591,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                           if state["analysis_loading"] else "")
                        + (f" · 선택 항목 약 {human_size(total)} 확보"
                           if items else ""))
-                put(3, "스페이스로 고르고 Enter를 누르면 정리합니다. "
-                       "숫자 키로 다른 탭 이동")
+                put(3, "Enter 자세히 보기 · 스페이스 선택 · "
+                       "c 선택 항목 정리 · 숫자 키로 다른 탭 이동")
                 name_w = max(24, width - 52)
                 columns = [("선택", 4, "left"), ("항목", name_w, "left"),
                            ("예상 확보", 10, "right"),
@@ -2560,8 +2607,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     for c in items]
                 if not items and not state["analysis_loading"]:
                     put(6, "  정리할 게 없어요. 깨끗합니다 🦥")
-                footer = ("↑↓/jk 이동 · 스페이스 선택 · Enter 정리 · "
-                          "g 다시 분석 · Tab/숫자 탭 이동 · q 종료")
+                footer = ("↑↓/jk 이동 · Enter 자세히 · 스페이스 선택 · "
+                          "c 정리 · g 다시 분석 · Tab/숫자 탭 · q 종료")
 
             # 정렬 중인 열 헤더에 방향 화살표
             sort_col = {0: (0, "▲"), 1: ("크기", "▼"), 2: ("크기", "▲"),
@@ -2646,6 +2693,54 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                                curses.A_DIM)
                 put_at(top + box_h - 2, left + 2,
                        "[y] 실행    [n/Esc] 취소", curses.A_BOLD)
+            if state["detail"] is not None:
+                detail = state["detail"]
+                dlines = detail.get("items") or []
+                box_w = min(82, width - 4)
+                visible_lines = min(max(1, len(dlines)),
+                                    max(1, height - 11))
+                box_h = min(visible_lines + 7, height - 2)
+                top = max(0, (height - box_h) // 2)
+                left = max(0, (width - box_w) // 2)
+                inner = box_w - 4
+                border = curses.A_BOLD | curses.color_pair(3)
+                put_at(top, left, "╭" + "─" * (box_w - 2) + "╮", border)
+                for r in range(top + 1, top + box_h - 1):
+                    put_at(r, left, "│" + " " * (box_w - 2) + "│", border)
+                put_at(top + box_h - 1, left,
+                       "╰" + "─" * (box_w - 2) + "╯", border)
+                selected = detail["name"] in state["analysis_selected"]
+                put_at(top + 1, left + 2,
+                       _pad(f"{'[x]' if selected else '[ ]'} "
+                            f"{detail['name']} · "
+                            f"{human_size(detail['size'])}", inner),
+                       curses.A_BOLD | curses.color_pair(3))
+                put_at(top + 2, left + 2,
+                       _pad(detail["detail"], inner))
+                detail["scroll"] = min(
+                    detail["scroll"],
+                    max(0, len(dlines) - visible_lines))
+                name_w = max(16, inner - 34)
+                for offset, (name, size, extra) in enumerate(
+                        dlines[detail["scroll"]:
+                               detail["scroll"] + visible_lines]):
+                    tier = size_tier(size)
+                    attr = curses.color_pair(3 + tier) if tier else 0
+                    if tier == 3:
+                        attr |= curses.A_BOLD
+                    put_at(top + 4 + offset, left + 2,
+                           _table_row([(name, name_w, "left"),
+                                       (human_size(size), 10, "right"),
+                                       (extra, 18, "left")]), attr)
+                if len(dlines) > visible_lines:
+                    put_at(top + box_h - 3, left + 2,
+                           f"{detail['scroll'] + 1}–"
+                           f"{min(len(dlines), detail['scroll'] + visible_lines)}"
+                           f" / {len(dlines)}개 · j/k 스크롤",
+                           curses.A_DIM)
+                put_at(top + box_h - 2, left + 2,
+                       "[스페이스] 선택/해제  [c] 선택 항목 정리  "
+                       "[Esc] 닫기", curses.A_BOLD)
             if state["searching"] is not None:
                 put(height - 2, f"검색: {state['searching']}▌  "
                                 "(Enter 적용 · Esc 취소)", curses.A_BOLD)
