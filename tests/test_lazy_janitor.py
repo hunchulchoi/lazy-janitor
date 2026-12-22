@@ -101,3 +101,16 @@ def test_apps(tmp_path):
     restored, failed = org.undo_last(history_path=history)
     assert restored == 1 and not failed
     assert (apps_dir / "Big.app").exists()
+
+
+def test_update_check(tmp_path):
+    assert org.extract_version('version = "1.5.0"') == "1.5.0"
+    assert org.extract_version("no version here") is None
+    newer = org.check_for_update(fetcher=lambda: 'version = "99.0.0"')
+    assert newer == "99.0.0"
+    same = org.check_for_update(
+        fetcher=lambda: f'version = "{org.VERSION}"')
+    assert same is None
+    broken = org.check_for_update(
+        fetcher=lambda: (_ for _ in ()).throw(OSError("offline")))
+    assert broken is None

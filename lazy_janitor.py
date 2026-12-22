@@ -13,9 +13,13 @@
 import argparse
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
+import threading
 import time
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -41,6 +45,54 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
+VERSION = "1.5.0"
+UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
+                    "lazy-janitor/main/pyproject.toml")
+
+
+def _version_tuple(version: str):
+    return tuple(int(part) for part in re.findall(r"\d+", version)[:3])
+
+
+def extract_version(text: str):
+    match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def check_for_update(fetcher=None):
+    """새 버전이 있으면 그 버전을, 없거나 확인이 안 되면 None을 돌려준다."""
+    if os.environ.get("LAZY_JANITOR_NO_UPDATE_CHECK"):
+        return None
+    try:
+        if fetcher is None:
+            with urllib.request.urlopen(UPDATE_CHECK_URL, timeout=2) as resp:
+                text = resp.read().decode("utf-8", "replace")
+        else:
+            text = fetcher()
+        latest = extract_version(text)
+    except Exception:
+        return None
+    if latest and _version_tuple(latest) > _version_tuple(VERSION):
+        return latest
+    return None
+
+
+def is_brew_install() -> bool:
+    here = str(Path(__file__).resolve())
+    return "/Cellar/lazy-janitor/" in here or "/homebrew/" in here
+
+
+def run_self_update() -> bool:
+    """brew 설치면 brew로 업데이트한다. 성공하면 True."""
+    if not is_brew_install() or not shutil.which("brew"):
+        print("자동 업데이트는 Homebrew 설치에서만 됩니다:")
+        print("  brew install hunchulchoi/tap/lazy-janitor")
+        return False
+    print("brew update 중...")
+    subprocess.run(["brew", "update"], check=False)
+    print("brew upgrade lazy-janitor 중...")
+    result = subprocess.run(["brew", "upgrade", "lazy-janitor"], check=False)
+    return result.returncode == 0
 
 
 def trash_dir_default() -> Path:
@@ -744,7 +796,16 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "trash_items": None,
         "apps": None,
         "app_selected": set(),
+        "update": None,
+        "update_requested": False,
     }
+
+    def _check_update_async():
+        latest = check_for_update()
+        if latest:
+            state["update"] = latest
+
+    threading.Thread(target=_check_update_async, daemon=True).start()
 
     def dl_visible():
         return [i for i in state["dl_items"]
@@ -832,6 +893,13 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             else:
                 refresh_apps()
             state["status"] = "새로고침했습니다"
+        elif key == ord("U"):
+            if state["update"]:
+                state["update_requested"] = True
+                return False
+            state["status"] = "새 버전 확인 중..."
+            threading.Thread(target=_check_update_async,
+                             daemon=True).start()
         elif key == ord("u") and tab in (0, 2):
             do_undo()
         elif tab == 0:
@@ -943,6 +1011,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
     def draw(stdscr):
         curses.curs_set(0)
+        stdscr.timeout(500)  # 업데이트 알림을 제때 그리려고 주기적으로 다시 그린다
         try:
             curses.start_color()
             curses.use_default_colors()
@@ -969,8 +1038,12 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             header = "  ".join(
                 f"[{t}]" if i == tab else f" {t} "
                 for i, t in enumerate(titles))
-            put(0, "Lazy Janitor — 다운로드·휴지통·앱 정리", curses.A_BOLD)
+            put(0, f"Lazy Janitor {VERSION} — 다운로드·휴지통·앱 정리",
+                curses.A_BOLD)
             put(1, header, curses.color_pair(3))
+            if state["update"]:
+                put(4, f"새 버전 {state['update']} 있음 — U 눌러 업데이트",
+                    curses.A_BOLD | curses.color_pair(3))
 
             if tab == 0:
                 trash_count = sum(1 for i in items if i["action"] == "trash")
@@ -1045,10 +1118,20 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             stdscr.refresh()
 
             key = stdscr.getch()
+            if key == -1:
+                continue
             if not handle_key(key):
                 break
 
     curses.wrapper(draw)
+    if state["update_requested"]:
+        print(f"Lazy Janitor {state['update']}로 업데이트합니다...")
+        if run_self_update():
+            exe = shutil.which("lazy-janitor")
+            if exe:
+                os.execv(exe, [exe, *sys.argv[1:]])
+        print("업데이트를 마치지 못했습니다. 직접 실행해 보세요:")
+        print("  brew update && brew upgrade lazy-janitor")
 
 
 def main(argv=None):
@@ -1061,11 +1144,24 @@ def main(argv=None):
     parser.add_argument("--undo", action="store_true", help="마지막 이동 되돌리기")
     parser.add_argument("--tui", action="store_true", help="터미널 UI (기본값)")
     parser.add_argument("--web", action="store_true", help="브라우저 UI")
+    parser.add_argument("--version", action="store_true", help="버전 출력")
+    parser.add_argument("--update", action="store_true",
+                        help="새 버전이 있으면 업데이트")
     parser.add_argument("--trash-dir", default=None)
     parser.add_argument("--app-dir", action="append", default=None)
     args = parser.parse_args(argv)
     root = Path(args.root).expanduser()
 
+    if args.version:
+        print(f"Lazy Janitor {VERSION}")
+        return 0
+    if args.update:
+        latest = check_for_update()
+        if not latest:
+            print(f"최신 버전입니다 ({VERSION})")
+            return 0
+        print(f"새 버전 {latest}로 업데이트합니다...")
+        return 0 if run_self_update() else 1
     if args.undo:
         restored, failed = undo_last()
         print(f"{restored}개 되돌림, {len(failed)}개 실패")
