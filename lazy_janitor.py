@@ -16,6 +16,7 @@ import os
 import plistlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -47,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -143,7 +144,8 @@ def size_tier(size: int) -> int:
     return 0
 
 
-PERMISSION_HINT = "접근 권한이 없습니다 — 시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한에서 터미널을 허용하세요"
+PERMISSION_HINT = ("접근 권한이 없습니다 — o를 누르면 전체 디스크 "
+                   "접근 권한 설정이 열립니다. 터미널을 허용하세요")
 
 
 def display_name(name) -> str:
@@ -247,6 +249,116 @@ def _migrate_legacy_history(history_path: Path):
         shutil.copy2(LEGACY_HISTORY_PATH, history_path)
 
 
+
+# ---------------------------------------------------------------- 기록 (SQLite)
+
+def _db_path(history_path: Path) -> Path:
+    return history_path.with_suffix(".db")
+
+
+def _db_connect(history_path: Path):
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(_db_path(history_path)))
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS events ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, "
+        "batch TEXT, action TEXT NOT NULL, src TEXT, dest TEXT, "
+        "size INTEGER DEFAULT 0, undone INTEGER DEFAULT 0)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)")
+    conn.execute("CREATE TABLE IF NOT EXISTS meta "
+                 "(key TEXT PRIMARY KEY, value TEXT)")
+    return conn
+
+
+def _import_json_history(conn, history_path: Path):
+    """기존 JSON 기록을 DB가 비어 있을 때 한 번 가져온다."""
+    done = conn.execute(
+        "SELECT value FROM meta WHERE key = 'json_imported'").fetchone()
+    if done:
+        return
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('json_imported', '1')")
+    count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    if count or not history_path.exists():
+        return
+    try:
+        history = json.loads(history_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    for entry in history:
+        batch = entry.get("at", "")
+        for move in entry.get("moves", []):
+            dest = move.get("to", "")
+            action = "휴지통으로 이동" if "/.Trash/" in dest else "정리 이동"
+            conn.execute(
+                "INSERT INTO events (ts, batch, action, src, dest, size) "
+                "VALUES (?, ?, ?, ?, ?, 0)",
+                (batch, batch, action, move.get("from", ""), dest))
+
+
+def record_events(events, history_path: Path = HISTORY_PATH):
+    """events: [(동작, 원본, 목적지, 크기)]를 SQLite에 기록한다."""
+    if not events:
+        return
+    try:
+        conn = _db_connect(history_path)
+        _import_json_history(conn, history_path)
+        ts = datetime.now().isoformat(timespec="seconds")
+        conn.executemany(
+            "INSERT INTO events (ts, batch, action, src, dest, size) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(ts, ts, action, str(src), str(dest), int(size or 0))
+             for action, src, dest, size in events])
+        conn.commit()
+        conn.close()
+    except sqlite3.Error:
+        pass  # 기록 실패가 본 작업을 막으면 안 된다
+
+
+def list_history(history_path: Path = HISTORY_PATH, limit: int = 1000):
+    try:
+        conn = _db_connect(history_path)
+        _import_json_history(conn, history_path)
+        conn.commit()
+        rows = conn.execute(
+            "SELECT ts, action, src, dest, size, undone FROM events "
+            "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        conn.close()
+    except sqlite3.Error:
+        return []
+    items = []
+    for ts, action, src, dest, size, undone in rows:
+        try:
+            epoch = datetime.fromisoformat(ts).timestamp()
+        except ValueError:
+            epoch = 0
+        items.append({
+            "name": display_name(Path(src).name if src else ""),
+            "path": Path(src or ""),
+            "category": action + (" (되돌림)" if undone else ""),
+            "action_label": action,
+            "dest": dest or "",
+            "size": size or 0,
+            "mtime": epoch,
+            "ts": ts,
+            "undone": bool(undone),
+        })
+    return items
+
+
+def history_stats(history_path: Path = HISTORY_PATH):
+    try:
+        conn = _db_connect(history_path)
+        _import_json_history(conn, history_path)
+        conn.commit()
+        rows = conn.execute(
+            "SELECT action, COUNT(*), COALESCE(SUM(size), 0) FROM events "
+            "GROUP BY action").fetchall()
+        conn.close()
+    except sqlite3.Error:
+        return {}
+    return {action: (count, total) for action, count, total in rows}
+
+
 def record_history(moves, root_label: str, history_path: Path = HISTORY_PATH):
     if not moves:
         return
@@ -258,6 +370,13 @@ def record_history(moves, root_label: str, history_path: Path = HISTORY_PATH):
             history = json.loads(history_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             history = []
+    record_events(
+        [("휴지통으로 이동" if "/.Trash/" in m["to"]
+          or root_label == "휴지통으로 이동" else "정리 이동",
+          m["from"], m["to"],
+          path_size(Path(m["to"])) if Path(m["to"]).exists() else 0)
+         for m in moves],
+        history_path)
     history.append({
         "at": datetime.now().isoformat(timespec="seconds"),
         "root": root_label,
@@ -327,6 +446,16 @@ def undo_last(history_path: Path = HISTORY_PATH):
             failed.append({"path": str(src), "error": str(exc)})
     history_path.write_text(
         json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        conn = _db_connect(history_path)
+        conn.execute(
+            "UPDATE events SET undone = 1 WHERE batch = "
+            "(SELECT batch FROM events WHERE undone = 0 "
+            "AND action != '영구 삭제' ORDER BY id DESC LIMIT 1)")
+        conn.commit()
+        conn.close()
+    except sqlite3.Error:
+        pass
     return restored, failed
 
 
@@ -349,7 +478,7 @@ def list_trash(trash_dir: Path = None):
 
 
 def empty_trash(trash_dir: Path = None, older_than_days: int = None,
-                now: float = None):
+                now: float = None, history_path: Path = HISTORY_PATH):
     """휴지통을 영구 삭제한다. (삭제 수, 확보 용량, 실패 목록) 반환."""
     trash_dir = trash_dir_default() if trash_dir is None else trash_dir
     now = time.time() if now is None else now
@@ -373,6 +502,8 @@ def empty_trash(trash_dir: Path = None, older_than_days: int = None,
                 path.unlink()
             deleted += 1
             freed += item["size"]
+            record_events([("영구 삭제", str(path), "", item["size"])],
+                          history_path)
         except OSError as exc:
             failed.append({"path": str(path), "error": str(exc)})
     return deleted, freed, failed
@@ -983,7 +1114,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
     state = {
         "tab": 0,  # 0 다운로드, 1 휴지통, 2 앱
-        "cursor": [0, 0, 0],
+        "cursor": [0, 0, 0, 0],
         "status": "",
         "confirm": None,  # (메시지, 실행 함수)
         "dl_recent": True,
@@ -993,11 +1124,12 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "dl_items": [],
         "trash_items": None,
         "apps": None,
+        "history_items": None,
         "app_selected": set(),
         "update": None,
         "update_requested": False,
-        "sort": [0, 1, 1],       # 탭별 정렬 모드 (휴지통·앱은 크기 큰순)
-        "filter": ["", "", ""],  # 탭별 검색어
+        "sort": [0, 1, 1, 3],       # 탭별 정렬 모드 (휴지통·앱은 크기 큰순)
+        "filter": ["", "", "", ""],  # 탭별 검색어
         "searching": None,       # 검색 입력 중이면 버퍼 문자열
     }
 
@@ -1046,6 +1178,11 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         state["cursor"][2] = min(state["cursor"][2],
                                  max(0, len(state["apps"]) - 1))
 
+    def refresh_history():
+        state["history_items"] = list_history(history_path)
+        state["cursor"][3] = min(state["cursor"][3],
+                                 max(0, len(state["history_items"]) - 1))
+
     refresh_downloads()
 
     def current_list():
@@ -1054,8 +1191,10 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             base = dl_visible()
         elif tab == 1:
             base = state["trash_items"] or []
-        else:
+        elif tab == 2:
             base = state["apps"] or []
+        else:
+            base = state["history_items"] or []
         return sort_items(filter_items(base, state["filter"][tab]),
                           state["sort"][tab])
 
@@ -1125,17 +1264,24 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 state["status"] = "검색 해제"
                 return True
             return False
-        if key == ord("/"):
+        if key == ord("o"):
+            subprocess.run(
+                ["open", "x-apple.systempreferences:"
+                 "com.apple.preference.security?Privacy_AllFiles"],
+                check=False)
+            state["status"] = ("설정에서 터미널의 전체 디스크 접근을 켠 뒤 "
+                               "터미널을 다시 시작하세요")
+        elif key == ord("/"):
             state["searching"] = state["filter"][tab]
         elif key == ord("s"):
             state["sort"][tab] = (state["sort"][tab] + 1) % len(SORT_MODES)
             state["cursor"][tab] = 0
             state["status"] = f"정렬: {SORT_MODES[state['sort'][tab]]}"
         if key == 9 or key == curses.KEY_RIGHT:  # Tab / →
-            state["tab"] = (tab + 1) % 3
+            state["tab"] = (tab + 1) % 4
         elif key == curses.KEY_BTAB or key == curses.KEY_LEFT:
-            state["tab"] = (tab - 1) % 3
-        elif key in (ord("1"), ord("2"), ord("3")):
+            state["tab"] = (tab - 1) % 4
+        elif key in (ord("1"), ord("2"), ord("3"), ord("4")):
             state["tab"] = key - ord("1")
         elif key in (curses.KEY_DOWN, ord("j")):
             state["cursor"][tab] = min(cursor + 1, max(0, len(items) - 1))
@@ -1150,8 +1296,10 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 refresh_downloads()
             elif tab == 1:
                 refresh_trash()
-            else:
+            elif tab == 2:
                 refresh_apps()
+            else:
+                refresh_history()
             state["status"] = "새로고침했습니다"
         elif key == ord("U"):
             if state["update"]:
@@ -1259,7 +1407,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 else:
                     def empty_old():
                         deleted, freed, failed = empty_trash(
-                            trash_dir, older_than_days=30)
+                            trash_dir, older_than_days=30,
+                            history_path=history_path)
                         state["status"] = (
                             f"{deleted}개 삭제, {human_size(freed)} 확보"
                             + (f", {len(failed)}개 실패" if failed else ""))
@@ -1280,7 +1429,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     state["status"] = "휴지통이 비어 있습니다"
                 else:
                     def empty_all():
-                        deleted, freed, failed = empty_trash(trash_dir)
+                        deleted, freed, failed = empty_trash(
+                            trash_dir, history_path=history_path)
                         state["status"] = (
                             f"{deleted}개 삭제, {human_size(freed)} 확보"
                             + (f", {len(failed)}개 실패" if failed else ""))
@@ -1389,6 +1539,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             refresh_trash()
         if state["tab"] == 2 and state["apps"] is None:
             refresh_apps()
+        if state["tab"] == 3 and state["history_items"] is None:
+            refresh_history()
         return True
 
     def draw(stdscr):
@@ -1419,7 +1571,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     except curses.error:
                         pass
 
-            titles = ["1 다운로드 정리", "2 휴지통 관리", "3 앱 정리"]
+            titles = ["1 다운로드 정리", "2 휴지통 관리", "3 앱 정리",
+                      "4 히스토리"]
             header = "  ".join(
                 f"[{t}]" if i == tab else f" {t} "
                 for i, t in enumerate(titles))
@@ -1493,7 +1646,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     for i in items]
                 footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · e 30일 지난 것만 비우기 · E 전체 비우기 · "
                           "g 새로고침 · Tab 탭 이동 · q 종료")
-            else:
+            elif tab == 2:
                 put(2, f"앱 {len(items)}개 · "
                        f"{human_size(sum(a['size'] for a in items))} (크기순) · "
                        f"선택 {len(state['app_selected'])}개")
@@ -1518,6 +1671,31 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     for a in items]
                 footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 선택 · Enter 휴지통으로 · d 정식 삭제 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
+            else:
+                stats = history_stats(history_path)
+                summary = " · ".join(
+                    f"{action} {count}개({human_size(total)})"
+                    for action, (count, total) in sorted(stats.items()))
+                put(2, f"기록 {len(items)}건" + (f" · {summary}" if summary
+                                                 else ""))
+                put(3, "SQLite에 기록됩니다: "
+                       + str(_db_path(history_path)).replace(
+                           str(Path.home()), "~"))
+                name_w = max(20, width - 64)
+                columns = [("날짜", 16, "left"), ("동작", 14, "left"),
+                           ("파일명", name_w, "left"),
+                           ("크기", 10, "right"), ("위치", 16, "left")]
+                rows = [
+                    (_table_row([
+                        (i["ts"][:16].replace("T", " "), 16, "left"),
+                        (i["category"], 14, "left"),
+                        (i["name"], name_w, "left"),
+                        (human_size(i["size"]), 10, "right"),
+                        (i["dest"].replace(str(Path.home()), "~"),
+                         16, "left")]), False, i["size"])
+                    for i in items]
+                footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · "
+                          "g 새로고침 · Tab 탭 이동 · q 종료")
 
             # 정렬 중인 열 헤더에 방향 화살표
             sort_col = {0: (0, "▲"), 1: ("크기", "▼"), 2: ("크기", "▲"),
@@ -1526,7 +1704,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         6: ("마지막 사용", "▲")}[state["sort"][tab]]
             columns = [
                 (title + sort_col[1]
-                 if (sort_col[0] == 0 and idx == (0 if tab == 1 else 1))
+                 if (sort_col[0] == 0
+                     and idx == (0 if tab == 1 else 2 if tab == 3 else 1))
                  or title == sort_col[0] else title, w, a)
                 for idx, (title, w, a) in enumerate(columns)]
             list_top, list_bottom = 5, height - 3
@@ -1621,6 +1800,8 @@ def main(argv=None):
     parser.add_argument("--tui", action="store_true", help="터미널 UI (기본값)")
     parser.add_argument("--web", action="store_true", help="브라우저 UI")
     parser.add_argument("--version", action="store_true", help="버전 출력")
+    parser.add_argument("--history", type=int, nargs="?", const=30,
+                        metavar="N", help="최근 정리·삭제 내역 N건 출력")
     parser.add_argument("--update", action="store_true",
                         help="새 버전이 있으면 업데이트")
     parser.add_argument("--trash-dir", default=None)
@@ -1628,6 +1809,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root = Path(args.root).expanduser()
 
+    if args.history:
+        for i in list_history(limit=args.history):
+            print(f"{i['ts'][:16].replace('T', ' ')}  {i['category']:<14}  "
+                  f"{i['name']}  {human_size(i['size'])}  {i['dest']}")
+        return 0
     if args.version:
         print(f"Lazy Janitor {VERSION}")
         return 0
