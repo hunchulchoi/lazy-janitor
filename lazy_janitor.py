@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.15.1"
+VERSION = "1.16.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -1698,8 +1698,14 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             header = "  ".join(
                 f"[{t}]" if i == tab else f" {t} "
                 for i, t in enumerate(titles))
-            put(0, f"Lazy Janitor {VERSION} — 다운로드·휴지통·앱 정리",
-                curses.A_BOLD)
+            try:
+                disk = shutil.disk_usage(root)
+                disk_info = (f" · 디스크 전체 {human_size(disk.total)}"
+                             f" · 남은 용량 {human_size(disk.free)}")
+            except OSError:
+                disk_info = ""
+            put(0, f"🦥 Lazy Janitor {VERSION} — 다운로드·휴지통·앱 정리"
+                   + disk_info, curses.A_BOLD)
             tags = ""
             if state["korean_input"]:
                 tags += "   [한글 입력 상태 — 키는 그대로 동작]"
