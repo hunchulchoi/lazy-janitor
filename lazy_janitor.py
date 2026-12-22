@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.16.1"
+VERSION = "1.17.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -561,10 +561,16 @@ def list_apps(app_dirs=None):
             apps.append({
                 "name": display_name(entry.stem),
                 "path": entry,
-                "size": path_size(entry),
+                "size": 0,
                 "mtime": mtime,
                 "location": str(base),
             })
+    if apps:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            sizes = pool.map(path_size, [a["path"] for a in apps])
+            for a, size in zip(apps, sizes):
+                a["size"] = size
     last_used = app_last_used([a["path"] for a in apps])
     for a in apps:
         a["last_used"] = last_used.get(str(a["path"]))
@@ -1197,7 +1203,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "dl_selected": set(), "dl_total": 0, "korean_input": False,
         "dl_items": [],
         "trash_items": None,
-        "apps": None,
+        "apps": None, "apps_loading": False,
         "history_items": None,
         "app_selected": set(),
         "update": None,
@@ -1244,14 +1250,28 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                                  max(0, len(state["trash_items"]) - 1))
 
     def refresh_apps():
-        try:
-            state["apps"] = list_apps(app_dirs)
-        except PermissionError:
-            state["apps"] = []
-            state["status"] = f"앱 폴더 {PERMISSION_HINT}"
-        state["app_selected"] = set()
-        state["cursor"][2] = min(state["cursor"][2],
-                                 max(0, len(state["apps"]) - 1))
+        """앱 목록은 백그라운드에서 불러온다 (크기 계산이 느림)."""
+        if state["apps_loading"]:
+            return
+        state["apps_loading"] = True
+
+        def load():
+            try:
+                apps = list_apps(app_dirs)
+                state["apps"] = apps
+            except PermissionError:
+                state["apps"] = []
+                state["status"] = f"앱 폴더 {PERMISSION_HINT}"
+            except Exception:
+                state["apps"] = state["apps"] or []
+            state["app_selected"] = {
+                p for p in state["app_selected"]
+                if any(str(a["path"]) == p for a in state["apps"])}
+            state["cursor"][2] = min(state["cursor"][2],
+                                     max(0, len(state["apps"]) - 1))
+            state["apps_loading"] = False
+
+        threading.Thread(target=load, daemon=True).start()
 
     def refresh_history():
         state["history_items"] = list_history(history_path)
@@ -1259,6 +1279,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                                  max(0, len(state["history_items"]) - 1))
 
     refresh_downloads()
+    refresh_apps()  # 앱 탭을 열 때 기다리지 않게 미리 로딩
 
     def current_list():
         tab = state["tab"]
@@ -1708,7 +1729,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                              f" · 남은 용량 {human_size(disk.free)}")
             except OSError:
                 disk_info = ""
-            put(0, f"🦥 Lazy Janitor {VERSION} — 다운로드·휴지통·앱 정리"
+            put(0, f"🦥 Lazy Janitor {VERSION}"
                    + disk_info, curses.A_BOLD)
             tags = ""
             if state["korean_input"]:
@@ -1786,8 +1807,10 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                           "g 새로고침 · Tab 탭 이동 · q 종료")
             elif tab == 2:
                 put(2, f"앱 {len(items)}개 · "
-                       f"{human_size(sum(a['size'] for a in items))} (크기순) · "
-                       f"선택 {len(state['app_selected'])}개")
+                       f"{human_size(sum(a['size'] for a in items))} · "
+                       f"선택 {len(state['app_selected'])}개"
+                       + (" · 불러오는 중..." if state["apps_loading"]
+                          else ""))
                 put(3, "Enter: 앱만 휴지통으로 · d: 관련 파일까지 정식 삭제 (brew 앱은 brew uninstall)")
                 name_w = max(20, width - 62)
                 columns = [("선택", 4, "left"), ("앱 이름", name_w, "left"),
