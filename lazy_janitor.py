@@ -45,7 +45,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -780,6 +780,21 @@ def _pad(text: str, width: int) -> str:
 def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             history_path: Path = HISTORY_PATH):
     import curses
+    import locale
+
+    # UTF-8 로케일이 아니면 curses가 한글을 깨뜨린다
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+    encoding = (locale.getlocale()[1] or "").lower()
+    if "utf" not in encoding:
+        for candidate in ("ko_KR.UTF-8", "en_US.UTF-8", "C.UTF-8", "UTF-8"):
+            try:
+                locale.setlocale(locale.LC_ALL, candidate)
+                break
+            except locale.Error:
+                continue
 
     trash_dir = trash_dir_default() if trash_dir is None else trash_dir
     app_dirs = APP_DIRS if app_dirs is None else app_dirs
