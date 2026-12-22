@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.12.0"
+VERSION = "1.12.1"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -1234,6 +1234,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
     def confirm(message, action, lines=None, title=None):
         # lines: [(이름, 크기, 부가정보)] — 실행 전에 대상 목록을 보여준다
+        if lines:
+            total = sum(size for _, size, _ in lines)
+            message = f"{message} (총 {human_size(total)})"
         state["confirm"] = {"message": message, "action": action,
                             "lines": lines or [], "title": title or message,
                             "scroll": 0}
@@ -1631,8 +1634,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 curses.A_BOLD)
             put(1, header, curses.color_pair(3))
             if state["update"]:
-                put(4, f"새 버전 {state['update']} 있음 — U 눌러 업데이트",
-                    curses.A_BOLD | curses.color_pair(3))
+                put(4, f"★ 새 버전 {state['update']} 있음 — "
+                       "U 눌러 업데이트하세요 ★",
+                    curses.A_BOLD | curses.color_pair(6))
             else:
                 info = f"정렬: {SORT_MODES[state['sort'][tab]]}(s)"
                 if state["filter"][tab]:
