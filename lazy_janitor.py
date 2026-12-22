@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -411,6 +411,28 @@ def apply_plan(root: Path, items, history_path: Path = HISTORY_PATH,
         for item in items
     ]
     return move_items(pairs, str(root), history_path)
+
+
+
+def delete_permanently(targets, history_path: Path = HISTORY_PATH):
+    """targets: [(경로, 크기)]를 휴지통 없이 바로 삭제한다.
+
+    (삭제 수, 실패 목록) 반환. SQLite에 영구 삭제로 기록한다.
+    """
+    deleted, failed = 0, []
+    for path, size in targets:
+        path = Path(path)
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            deleted += 1
+            record_events([("영구 삭제", str(path), "", size)],
+                          history_path)
+        except OSError as exc:
+            failed.append({"path": str(path), "error": str(exc)})
+    return deleted, failed
 
 
 def move_to_trash(paths, history_path: Path = HISTORY_PATH,
@@ -1340,28 +1362,41 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     state["dl_disabled_categories"] = (
                         all_categories - {category})
                 state["cursor"][0] = 0
-            elif key == ord("d") and items:
+            elif key in (ord("d"), ord("D")) and items:
+                permanent = key == ord("D")
                 targets = [i for i in items
                            if str(i["path"]) in state["dl_selected"]]
                 if not targets:
                     targets = [items[cursor]]
 
-                def delete_selected(targets=targets):
-                    moved, failed = move_to_trash(
-                        [i["path"] for i in targets],
-                        history_path=history_path, trash_dir=trash_dir)
-                    state["status"] = (
-                        f"{len(moved)}개 휴지통으로 이동"
-                        + (f", {len(failed)}개 실패" if failed else "")
-                        + " (u로 되돌리기 가능)")
+                def delete_selected(targets=targets, permanent=permanent):
+                    if permanent:
+                        deleted, failed = delete_permanently(
+                            [(i["path"], i["size"]) for i in targets],
+                            history_path)
+                        state["status"] = (
+                            f"{deleted}개 영구 삭제"
+                            + (f", {len(failed)}개 실패" if failed else ""))
+                    else:
+                        moved, failed = move_to_trash(
+                            [i["path"] for i in targets],
+                            history_path=history_path, trash_dir=trash_dir)
+                        state["status"] = (
+                            f"{len(moved)}개 휴지통으로 이동"
+                            + (f", {len(failed)}개 실패" if failed else "")
+                            + " (u로 되돌리기 가능)")
                     refresh_downloads()
                 confirm(
-                    f"파일 {len(targets)}개를 휴지통으로 보낼까요?",
+                    f"파일 {len(targets)}개를 "
+                    + ("영구 삭제할까요? 되돌릴 수 없습니다."
+                       if permanent else "휴지통으로 보낼까요?"),
                     delete_selected,
-                    lines=[(i["path"].name, i["size"], "휴지통으로 삭제")
+                    lines=[(i["path"].name, i["size"],
+                            "영구 삭제" if permanent else "휴지통으로 삭제")
                            for i in sorted(targets,
                                            key=lambda x: -x["size"])],
-                    title=f"삭제할 목록 {len(targets)}개 · "
+                    title=f"{'영구 ' if permanent else ''}삭제할 목록 "
+                          f"{len(targets)}개 · "
                           f"{human_size(sum(i['size'] for i in targets))}")
             elif key in (ord("a"), 10, 13) and items:
                 selected = [i for i in items
@@ -1454,7 +1489,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 else:
                     state["app_selected"].add(path)
                 state["cursor"][2] = min(cursor + 1, len(items) - 1)
-            elif key == ord("d") and items:
+            elif key in (ord("d"), ord("D")) and items:
+                permanent = key == ord("D")
                 selected = [a for a in items
                             if str(a["path"]) in state["app_selected"]]
                 if not selected:
@@ -1475,7 +1511,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 total = sum(size for _, size, _ in lines)
                 brew_count = sum(1 for _, token, _ in plan if token)
 
-                def uninstall(plan=plan, brew_count=brew_count):
+                def uninstall(plan=plan, brew_count=brew_count,
+                              permanent=permanent):
                     done, failed = 0, []
                     trash_paths = []
                     for a, token, leftovers in plan:
@@ -1490,7 +1527,18 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         else:
                             trash_paths.append(a["path"])
                             trash_paths.extend(p for p, _ in leftovers)
-                    if trash_paths:
+                    if trash_paths and permanent:
+                        sizes = {str(a["path"]): a["size"]
+                                 for a, _, _ in plan}
+                        sizes.update({str(p): s for _, _, leftovers in plan
+                                      for p, s in leftovers})
+                        deleted, move_failed = delete_permanently(
+                            [(p, sizes.get(str(p), 0))
+                             for p in trash_paths], history_path)
+                        if not move_failed:
+                            done += len(plan) - brew_count
+                        failed.extend(f["path"] for f in move_failed)
+                    elif trash_paths:
                         moved, move_failed = move_to_trash(
                             trash_paths, history_path=history_path,
                             trash_dir=trash_dir)
@@ -1500,13 +1548,16 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     state["status"] = (
                         f"정식 삭제 {done}개 앱"
                         + (f", {len(failed)}개 실패" if failed else "")
-                        + " (휴지통행은 u로 되돌리기 가능)")
+                        + ("" if permanent
+                           else " (휴지통행은 u로 되돌리기 가능)"))
                     refresh_apps()
                 confirm(
                     f"앱 {len(selected)}개를 관련 파일까지 정식 삭제할까요? "
                     + (f"brew 앱 {brew_count}개는 brew uninstall로 지워져 "
                        "되돌릴 수 없습니다. " if brew_count else "")
-                    + "나머지는 휴지통으로 가서 되돌릴 수 있습니다.",
+                    + ("나머지도 영구 삭제되어 되돌릴 수 없습니다."
+                       if permanent
+                       else "나머지는 휴지통으로 가서 되돌릴 수 있습니다."),
                     uninstall, lines=lines,
                     title=f"정식 삭제할 목록 · 앱 {len(selected)}개 · "
                           f"총 {human_size(total)}")
@@ -1620,7 +1671,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                          16, "left")]),
                      i["action"] == "trash", i["size"])
                     for i in items]
-                footer = ("↑↓/jk 이동 · 스페이스 선택 · A 전체 선택 · d 삭제 · Enter 정리 · / 검색 · s 정렬 · f 종류만 보기 · "
+                footer = ("↑↓/jk 이동 · 스페이스 선택 · A 전체 선택 · d 삭제 · Enter 정리 · d 삭제 · D 영구 삭제 · / 검색 · s 정렬 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
             elif tab == 1:
                 now = time.time()
@@ -1669,7 +1720,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                          16, "left"),
                         (a["location"], 16, "left")]), False, a["size"])
                     for a in items]
-                footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 선택 · Enter 휴지통으로 · d 정식 삭제 · "
+                footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 선택 · Enter 휴지통으로 · d 정식 삭제 · D 영구 정식 삭제 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
             else:
                 stats = history_stats(history_path)
