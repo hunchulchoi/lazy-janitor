@@ -33,6 +33,13 @@
 
 ## 사용법
 
+Homebrew로 설치할 수 있다.
+
+```sh
+brew install hunchulchoi/tap/lazy-janitor
+lazy-janitor
+```
+
 앱 번들을 만들어 실행하면 터미널 창이 열리고 TUI가 뜬다.
 
 ```sh
