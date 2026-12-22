@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.26.0"
+VERSION = "1.27.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -2841,6 +2841,41 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 put_at(top + 2, left + 2, _pad(notice["message"], inner),
                        curses.A_BOLD)
                 put_at(top + 4, left + 2, _pad(notice["hint"], inner))
+            loading_label = None
+            if tab == 6 and state["analysis_loading"]:
+                loading_label = ("분석 중", "지울 만한 것들을 찾고 있어요")
+            elif tab == 2 and state["apps_loading"]:
+                loading_label = ("앱 목록 불러오는 중",
+                                 "앱 용량과 마지막 사용일을 확인하고 있어요")
+            elif tab == 4 and state["docker_loading"]:
+                loading_label = ("도커 불러오는 중",
+                                 "이미지와 볼륨을 확인하고 있어요")
+            elif tab == 5 and state["cache_loading"]:
+                loading_label = ("캐시 불러오는 중",
+                                 "캐시 폴더 용량을 재고 있어요")
+            if loading_label and state["confirm"] is None \
+                    and state["detail"] is None \
+                    and state["notice"] is None:
+                spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 8) % 10]
+                box_w = min(64, width - 4)
+                box_h = 7
+                top = max(0, (height - box_h) // 2)
+                left = max(0, (width - box_w) // 2)
+                inner = box_w - 4
+                border = curses.A_BOLD | curses.color_pair(3)
+                put_at(top, left, "╭" + "─" * (box_w - 2) + "╮", border)
+                for r in range(top + 1, top + box_h - 1):
+                    put_at(r, left, "│" + " " * (box_w - 2) + "│", border)
+                put_at(top + box_h - 1, left,
+                       "╰" + "─" * (box_w - 2) + "╯", border)
+                put_at(top + 1, left + 2,
+                       _pad(f"{spinner} {loading_label[0]}", inner),
+                       curses.A_BOLD | curses.color_pair(3))
+                put_at(top + 2, left + 2,
+                       _pad(loading_label[1], inner), curses.A_BOLD)
+                put_at(top + 4, left + 2,
+                       _pad("숫자 키로 다른 탭으로 갈 수 있어요", inner),
+                       curses.A_DIM)
             if state["searching"] is not None:
                 put(height - 2, f"검색: {state['searching']}▌  "
                                 "(Enter 적용 · Esc 취소)", curses.A_BOLD)
