@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.31.1"
+VERSION = "1.31.2"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -2759,6 +2759,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
     def draw(stdscr):
         curses.curs_set(0)
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(25)  # Esc가 타임아웃에 먹히지 않게
         stdscr.timeout(500)  # 업데이트 알림을 제때 그리려고 주기적으로 다시 그린다
         try:
             curses.start_color()
