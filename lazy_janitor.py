@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.21.0"
+VERSION = "1.22.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -733,6 +733,87 @@ def list_caches(cache_dirs=None):
     return sorted(items, key=lambda i: -i["size"])
 
 
+
+def analyze_cleanup(root, trash_dir):
+    """지울 만한 후보를 찾는다. 각 후보는 실행 종류(kind)를 가진다."""
+    candidates = []
+    now = time.time()
+    # 휴지통 30일 지난 것
+    try:
+        old_trash = [i for i in list_trash(trash_dir)
+                     if now - i["mtime"] >= 30 * 86400]
+    except Exception:
+        old_trash = []
+    if old_trash:
+        candidates.append({
+            "name": "휴지통 30일 지난 항목", "kind": "trash_old",
+            "size": sum(i["size"] for i in old_trash),
+            "detail": f"{len(old_trash)}개 영구 삭제", "paths": []})
+    # 다운로드 오래된 설치파일
+    try:
+        installers = [i for i in scan(root, exclude_recent_days=0)
+                      if i["action"] == "trash"]
+    except Exception:
+        installers = []
+    if installers:
+        candidates.append({
+            "name": "다운로드 오래된 설치파일", "kind": "old_installers",
+            "size": sum(i["size"] for i in installers),
+            "detail": f"{len(installers)}개 휴지통으로",
+            "paths": [str(i["path"]) for i in installers]})
+    # 큰 캐시 (200MB 이상)
+    big_caches = [i for i in list_caches() if i["size"] >= 200_000_000]
+    if big_caches:
+        candidates.append({
+            "name": "큰 캐시 폴더", "kind": "cache_paths",
+            "size": sum(i["size"] for i in big_caches),
+            "detail": f"{len(big_caches)}개 영구 삭제",
+            "paths": [str(i["path"]) for i in big_caches]})
+    # Xcode DerivedData
+    derived = (Path.home() / "Library" / "Developer" / "Xcode"
+               / "DerivedData")
+    if derived.is_dir():
+        size = path_size(derived)
+        if size > 0:
+            candidates.append({
+                "name": "Xcode DerivedData", "kind": "cache_paths",
+                "size": size, "detail": "빌드 캐시 영구 삭제",
+                "paths": [str(derived)]})
+    # 도커 prune 가능 용량
+    try:
+        df = subprocess.run(
+            ["docker", "system", "df", "--format", "{{json .}}"],
+            capture_output=True, text=True, timeout=15)
+        reclaim = 0
+        if df.returncode == 0:
+            for line in df.stdout.splitlines():
+                d = json.loads(line)
+                reclaim += _parse_docker_size(
+                    str(d.get("Reclaimable", "")).split(" ")[0])
+        if reclaim > 0:
+            candidates.append({
+                "name": "도커 prune", "kind": "docker_prune",
+                "size": reclaim,
+                "detail": "이름 없는 이미지·안 쓰는 볼륨·빌드 캐시",
+                "paths": []})
+    except Exception:
+        pass
+    # 오래 안 쓴 앱 (안내용)
+    try:
+        unused = [a for a in list_apps()
+                  if a.get("last_used")
+                  and now - a["last_used"] >= 180 * 86400]
+    except Exception:
+        unused = []
+    if unused:
+        candidates.append({
+            "name": "180일 넘게 안 쓴 앱", "kind": "unused_apps",
+            "size": sum(a["size"] for a in unused),
+            "detail": f"{len(unused)}개 — 앱 탭에서 확인",
+            "paths": []})
+    return sorted(candidates, key=lambda c: -c["size"])
+
+
 def app_bundle_id(app_path: Path):
     plist = app_path / "Contents" / "Info.plist"
     try:
@@ -1348,8 +1429,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
     app_dirs = APP_DIRS if app_dirs is None else app_dirs
 
     state = {
-        "tab": 0,  # 0 다운로드, 1 휴지통, 2 앱
-        "cursor": [0, 0, 0, 0, 0, 0],
+        "tab": 6,  # 0 다운로드, 1 휴지통, 2 앱
+        "cursor": [0, 0, 0, 0, 0, 0, 0],
         "status": "", "busy": False, "log": [],
         "confirm": None,  # (메시지, 실행 함수)
         "dl_recent": True,
@@ -1364,11 +1445,13 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "docker_selected": set(),
         "cache_items": None, "cache_loading": False,
         "cache_selected": set(),
+        "analysis_items": None, "analysis_loading": False,
+        "analysis_selected": set(),
         "app_selected": set(),
         "update": None,
         "update_requested": False,
-        "sort": [0, 1, 1, 3, 1, 1],       # 탭별 정렬 모드 (휴지통·앱은 크기 큰순)
-        "filter": ["", "", "", "", "", ""],  # 탭별 검색어
+        "sort": [0, 1, 1, 3, 1, 1, 1],       # 탭별 정렬 모드 (휴지통·앱은 크기 큰순)
+        "filter": ["", "", "", "", "", "", ""],  # 탭별 검색어
         "searching": None,       # 검색 입력 중이면 버퍼 문자열
     }
 
@@ -1476,6 +1559,24 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
         threading.Thread(target=load, daemon=True).start()
 
+    def refresh_analysis():
+        if state["analysis_loading"]:
+            return
+        state["analysis_loading"] = True
+
+        def load():
+            try:
+                items = analyze_cleanup(root, trash_dir)
+            except Exception:
+                items = []
+            state["analysis_items"] = items
+            state["analysis_selected"] = {
+                c["name"] for c in items if c["kind"] != "unused_apps"}
+            state["cursor"][6] = 0
+            state["analysis_loading"] = False
+
+        threading.Thread(target=load, daemon=True).start()
+
     def refresh_history():
         state["history_items"] = list_history(history_path)
         state["cursor"][3] = min(state["cursor"][3],
@@ -1483,6 +1584,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
     refresh_downloads()
     refresh_apps()  # 앱 탭을 열 때 기다리지 않게 미리 로딩
+    refresh_analysis()
 
     def current_list():
         tab = state["tab"]
@@ -1496,8 +1598,10 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             base = state["history_items"] or []
         elif tab == 4:
             base = state["docker_items"] or []
-        else:
+        elif tab == 5:
             base = state["cache_items"] or []
+        else:
+            base = state["analysis_items"] or []
         return sort_items(filter_items(base, state["filter"][tab]),
                           state["sort"][tab])
 
@@ -1587,9 +1691,10 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         # (탭 이동과 종료는 허용)
         if ((state["tab"] == 2 and state["apps_loading"])
                 or (state["tab"] == 4 and state["docker_loading"])
-                or (state["tab"] == 5 and state["cache_loading"])) \
-                and key not in (ord("1"), ord("2"), ord("3"), ord("4"),
-                                ord("5"), ord("6"), 9, 260, 261,
+                or (state["tab"] == 5 and state["cache_loading"])
+                or (state["tab"] == 6 and state["analysis_loading"])) \
+                and key not in (ord("0"), ord("1"), ord("2"), ord("3"),
+                                ord("4"), ord("5"), ord("6"), 9, 260, 261,
                                 ord("q"), ord("U")):
             state["status"] = "목록 불러오는 중입니다. 잠시만 기다려주세요"
             return True
@@ -1621,9 +1726,11 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             state["cursor"][tab] = 0
             state["status"] = f"정렬: {SORT_MODES[state['sort'][tab]]}"
         if key == 9 or key == curses.KEY_RIGHT:  # Tab / →
-            state["tab"] = (tab + 1) % 6
+            state["tab"] = (tab + 1) % 7
         elif key == curses.KEY_BTAB or key == curses.KEY_LEFT:
-            state["tab"] = (tab - 1) % 6
+            state["tab"] = (tab - 1) % 7
+        elif key == ord("0"):
+            state["tab"] = 6
         elif key in (ord("1"), ord("2"), ord("3"), ord("4"),
                      ord("5"), ord("6")):
             state["tab"] = key - ord("1")
@@ -1646,8 +1753,10 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 refresh_history()
             elif tab == 4:
                 refresh_docker()
-            else:
+            elif tab == 5:
                 refresh_caches()
+            else:
+                refresh_analysis()
             state["status"] = "새로고침했습니다"
         elif key == ord("U"):
             if state["update"]:
@@ -2068,6 +2177,63 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     lines=[(i["name"], i["size"], i["location"])
                            for i in targets],
                     title=f"삭제할 캐시 {len(targets)}개")
+        elif tab == 6:
+            if key == ord(" "):
+                if items and items[cursor]["kind"] != "unused_apps":
+                    name = items[cursor]["name"]
+                    if name in state["analysis_selected"]:
+                        state["analysis_selected"].discard(name)
+                    else:
+                        state["analysis_selected"].add(name)
+                    state["cursor"][6] = min(cursor + 1, len(items) - 1)
+            elif key in (10, 13) and items:
+                targets = [c for c in items
+                           if c["name"] in state["analysis_selected"]]
+                if not targets:
+                    state["status"] = "스페이스로 정리할 항목을 선택하세요"
+                else:
+                    def clean(targets=targets):
+                        for c in targets:
+                            log(f"정리 중: {c['name']} "
+                                f"({human_size(c['size'])})")
+                            try:
+                                if c["kind"] == "trash_old":
+                                    empty_trash(trash_dir, older_than_days=30,
+                                                history_path=history_path)
+                                elif c["kind"] == "old_installers":
+                                    move_to_trash(
+                                        [Path(p) for p in c["paths"]],
+                                        history_path=history_path,
+                                        trash_dir=trash_dir)
+                                elif c["kind"] == "cache_paths":
+                                    delete_permanently(
+                                        [(Path(p), 0) for p in c["paths"]],
+                                        history_path)
+                                elif c["kind"] == "docker_prune":
+                                    for cmd in (
+                                            ["docker", "image", "prune",
+                                             "-f"],
+                                            ["docker", "volume", "prune",
+                                             "-f"],
+                                            ["docker", "builder", "prune",
+                                             "-f"]):
+                                        subprocess.run(
+                                            cmd, capture_output=True,
+                                            text=True, timeout=600)
+                            except Exception as exc:
+                                log(f"실패 {c['name']}: {exc}")
+                        state["status"] = (
+                            f"정리 완료 — 약 "
+                            f"{human_size(sum(c['size'] for c in targets))} "
+                            "확보 예상")
+                        refresh_analysis()
+                        refresh_downloads()
+                    confirm(
+                        f"선택한 {len(targets)}개 항목을 정리할까요?",
+                        clean,
+                        lines=[(c["name"], c["size"], c["detail"])
+                               for c in targets],
+                        title="정리할 항목")
         # 탭을 처음 열면 목록을 불러온다
         if state["tab"] == 1 and state["trash_items"] is None:
             refresh_trash()
@@ -2079,6 +2245,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             refresh_docker()
         if state["tab"] == 5 and state["cache_items"] is None:
             refresh_caches()
+        if state["tab"] == 6 and state["analysis_items"] is None:
+            refresh_analysis()
         return True
 
     def handle_key(key):
@@ -2122,10 +2290,11 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         pass
 
             titles = ["1 다운로드", "2 휴지통", "3 앱", "4 히스토리",
-                      "5 도커", "6 캐시"]
+                      "5 도커", "6 캐시", "0 분석"]
+            order = [6, 0, 1, 2, 3, 4, 5]
             header = "  ".join(
-                f"[{t}]" if i == tab else f" {t} "
-                for i, t in enumerate(titles))
+                f"[{titles[i]}]" if i == tab else f" {titles[i]} "
+                for i in order)
             try:
                 disk = shutil.disk_usage(root)
                 disk_info = (f" · 디스크 전체 {human_size(disk.total)}"
@@ -2313,6 +2482,32 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 footer = ("↑↓/jk 이동 · 스페이스 선택 · A 전체 선택 · "
                           "d 삭제 · D 영구 삭제 · / 검색 · s 정렬 · "
                           "g 새로고침 · Tab 탭 이동 · q 종료")
+            elif tab == 6:
+                total = sum(c["size"] for c in items
+                            if c["name"] in state["analysis_selected"])
+                put(2, "지울 만한 것들을 찾았어요"
+                       + (" · ⏳ 분석 중..."
+                          if state["analysis_loading"] else "")
+                       + (f" · 선택 항목 약 {human_size(total)} 확보"
+                          if items else ""))
+                put(3, "스페이스로 고르고 Enter를 누르면 정리합니다. "
+                       "숫자 키로 다른 탭 이동")
+                name_w = max(24, width - 52)
+                columns = [("선택", 4, "left"), ("항목", name_w, "left"),
+                           ("예상 확보", 10, "right"),
+                           ("설명", 26, "left")]
+                rows = [
+                    (_table_row([
+                        ("[x]" if c["name"] in state["analysis_selected"]
+                         else "[ ]", 4, "left"),
+                        (c["name"], name_w, "left"),
+                        (human_size(c["size"]), 10, "right"),
+                        (c["detail"], 26, "left")]), False, c["size"])
+                    for c in items]
+                if not items and not state["analysis_loading"]:
+                    put(6, "  정리할 게 없어요. 깨끗합니다 🦥")
+                footer = ("↑↓/jk 이동 · 스페이스 선택 · Enter 정리 · "
+                          "g 다시 분석 · Tab/숫자 탭 이동 · q 종료")
 
             # 정렬 중인 열 헤더에 방향 화살표
             sort_col = {0: (0, "▲"), 1: ("크기", "▼"), 2: ("크기", "▲"),
