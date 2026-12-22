@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.22.0"
+VERSION = "1.23.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -761,8 +761,47 @@ def analyze_cleanup(root, trash_dir):
             "size": sum(i["size"] for i in installers),
             "detail": f"{len(installers)}개 휴지통으로",
             "paths": [str(i["path"]) for i in installers]})
-    # 큰 캐시 (200MB 이상)
-    big_caches = [i for i in list_caches() if i["size"] >= 200_000_000]
+    # 개발 캐시
+    home = Path.home()
+    dev_cache_paths = [
+        home / ".npm" / "_cacache", home / ".gradle" / "caches",
+        home / ".cache" / "pip", home / "Library" / "Caches" / "Homebrew",
+        home / ".cargo" / "registry" / "cache",
+        home / ".pnpm-store", home / "Library" / "pnpm" / "store",
+        home / ".bun" / "install" / "cache",
+        home / "Library" / "Caches" / "go-build",
+        home / ".composer" / "cache", home / ".pub-cache",
+        home / ".yarn" / "cache", home / ".cache" / "yarn",
+    ]
+    dev_caches = []
+    for path in dev_cache_paths:
+        if path.is_dir():
+            size = path_size(path)
+            if size >= 50_000_000:
+                dev_caches.append((path, size))
+    if dev_caches:
+        names = ", ".join(
+            str(pth).replace(str(home), "~") for pth, _ in dev_caches[:3])
+        candidates.append({
+            "name": "개발 캐시", "kind": "cache_paths",
+            "size": sum(s for _, s in dev_caches),
+            "detail": f"{len(dev_caches)}곳 ({names}"
+                      + (" 등)" if len(dev_caches) > 3 else ")"),
+            "paths": [str(pth) for pth, _ in dev_caches]})
+    # Maven 로컬 저장소 (다시 받아야 해서 기본 선택 안 함)
+    m2 = home / ".m2" / "repository"
+    if m2.is_dir():
+        size = path_size(m2)
+        if size >= 50_000_000:
+            candidates.append({
+                "name": "Maven 로컬 저장소", "kind": "cache_paths",
+                "size": size, "detail": "~/.m2/repository (다시 받음)",
+                "paths": [str(m2)], "preselect": False})
+    dev_path_set = {str(pth) for pth, _ in dev_caches}
+    # 큰 캐시 (200MB 이상, 개발 캐시와 겹치는 건 제외)
+    big_caches = [i for i in list_caches()
+                  if i["size"] >= 200_000_000
+                  and str(i["path"]) not in dev_path_set]
     if big_caches:
         candidates.append({
             "name": "큰 캐시 폴더", "kind": "cache_paths",
@@ -1571,7 +1610,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 items = []
             state["analysis_items"] = items
             state["analysis_selected"] = {
-                c["name"] for c in items if c["kind"] != "unused_apps"}
+                c["name"] for c in items
+                if c["kind"] != "unused_apps"
+                and c.get("preselect", True)}
             state["cursor"][6] = 0
             state["analysis_loading"] = False
 
