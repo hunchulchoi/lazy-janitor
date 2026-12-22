@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.19.0"
+VERSION = "1.21.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -601,6 +601,136 @@ def list_apps(app_dirs=None):
         a["last_used"] = last_used.get(str(a["path"]))
     return sorted(apps, key=lambda a: a["size"], reverse=True)
 
+
+
+
+def _parse_docker_size(text) -> int:
+    m = re.match(r"([0-9.]+)\s*([KMGT]?B)", str(text or ""), re.I)
+    if not m:
+        return 0
+    mult = {"B": 1, "KB": 1000, "MB": 1000 ** 2,
+            "GB": 1000 ** 3, "TB": 1000 ** 4}
+    return int(float(m.group(1)) * mult.get(m.group(2).upper(), 1))
+
+
+def list_docker():
+    """도커 이미지·볼륨 목록. (목록, 오류 메시지) 반환."""
+    items = []
+    try:
+        result = subprocess.run(
+            ["docker", "images", "--format", "{{json .}}"],
+            capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return [], "docker 명령을 찾을 수 없습니다"
+    if result.returncode != 0:
+        err = (result.stderr or "").strip().splitlines()
+        return [], (err[-1] if err else "도커에 연결할 수 없습니다")
+    for line in result.stdout.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        name = f"{d.get('Repository', '')}:{d.get('Tag', '')}"
+        items.append({
+            "name": name, "category": "이미지",
+            "size": _parse_docker_size(d.get("Size")),
+            "mtime": 0, "detail": d.get("CreatedSince", ""),
+            "docker_id": d.get("ID", ""), "kind": "image",
+        })
+    # 볼륨 크기는 system df -v에서 가져온다
+    sizes = {}
+    try:
+        df = subprocess.run(
+            ["docker", "system", "df", "-v", "--format", "{{json .}}"],
+            capture_output=True, text=True, timeout=30)
+        if df.returncode == 0:
+            data = json.loads(df.stdout)
+            for v in data.get("Volumes") or []:
+                sizes[v.get("Name", "")] = _parse_docker_size(
+                    v.get("Size"))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    try:
+        vols = subprocess.run(
+            ["docker", "volume", "ls", "--format", "{{json .}}"],
+            capture_output=True, text=True, timeout=15)
+        for line in vols.stdout.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            name = d.get("Name", "")
+            items.append({
+                "name": name, "category": "볼륨",
+                "size": sizes.get(name, 0), "mtime": 0,
+                "detail": d.get("Driver", ""),
+                "docker_id": name, "kind": "volume",
+            })
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return sorted(items, key=lambda i: -i["size"]), None
+
+
+def delete_docker(items, force=False):
+    """(삭제 수, 실패 [(이름, 오류)]) 반환."""
+    done, failed = 0, []
+    for item in items:
+        if item["kind"] == "image":
+            cmd = ["docker", "rmi"] + (["-f"] if force else []) \
+                + [item["docker_id"]]
+        else:
+            cmd = ["docker", "volume", "rm"] \
+                + (["-f"] if force else []) + [item["docker_id"]]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            failed.append((item["name"], str(exc)))
+            continue
+        if result.returncode == 0:
+            done += 1
+        else:
+            err = (result.stderr or result.stdout or "").strip()
+            failed.append((item["name"], err.splitlines()[-1]
+                           if err else "실패"))
+    return done, failed
+
+
+
+CACHE_DIRS = [Path.home() / "Library" / "Caches",
+              Path.home() / ".cache"]
+
+
+def list_caches(cache_dirs=None):
+    """캐시 폴더 바로 아래 항목들을 크기순으로 돌려준다."""
+    items = []
+    for base in (CACHE_DIRS if cache_dirs is None else cache_dirs):
+        if not base.is_dir():
+            continue
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            items.append({
+                "name": display_name(entry.name),
+                "path": entry, "size": 0, "mtime": mtime,
+                "category": "캐시",
+                "location": str(base).replace(str(Path.home()), "~"),
+            })
+    if items:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            sizes = pool.map(path_size, [i["path"] for i in items])
+            for item, size in zip(items, sizes):
+                item["size"] = size
+    return sorted(items, key=lambda i: -i["size"])
 
 
 def app_bundle_id(app_path: Path):
@@ -1219,7 +1349,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
     state = {
         "tab": 0,  # 0 다운로드, 1 휴지통, 2 앱
-        "cursor": [0, 0, 0, 0],
+        "cursor": [0, 0, 0, 0, 0, 0],
         "status": "", "busy": False, "log": [],
         "confirm": None,  # (메시지, 실행 함수)
         "dl_recent": True,
@@ -1230,11 +1360,15 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "trash_items": None,
         "apps": None, "apps_loading": False,
         "history_items": None,
+        "docker_items": None, "docker_loading": False,
+        "docker_selected": set(),
+        "cache_items": None, "cache_loading": False,
+        "cache_selected": set(),
         "app_selected": set(),
         "update": None,
         "update_requested": False,
-        "sort": [0, 1, 1, 3],       # 탭별 정렬 모드 (휴지통·앱은 크기 큰순)
-        "filter": ["", "", "", ""],  # 탭별 검색어
+        "sort": [0, 1, 1, 3, 1, 1],       # 탭별 정렬 모드 (휴지통·앱은 크기 큰순)
+        "filter": ["", "", "", "", "", ""],  # 탭별 검색어
         "searching": None,       # 검색 입력 중이면 버퍼 문자열
     }
 
@@ -1303,6 +1437,45 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
         threading.Thread(target=load, daemon=True).start()
 
+    def refresh_docker():
+        if state["docker_loading"]:
+            return
+        state["docker_loading"] = True
+
+        def load():
+            items, error = list_docker()
+            state["docker_items"] = items
+            if error:
+                state["status"] = f"도커: {error}"
+            state["docker_selected"] = {
+                n for n in state["docker_selected"]
+                if any(i["name"] == n for i in items)}
+            state["cursor"][4] = min(state["cursor"][4],
+                                     max(0, len(items) - 1))
+            state["docker_loading"] = False
+
+        threading.Thread(target=load, daemon=True).start()
+
+    def refresh_caches():
+        if state["cache_loading"]:
+            return
+        state["cache_loading"] = True
+
+        def load():
+            try:
+                items = list_caches()
+            except Exception:
+                items = []
+            state["cache_items"] = items
+            state["cache_selected"] = {
+                p for p in state["cache_selected"]
+                if any(str(i["path"]) == p for i in items)}
+            state["cursor"][5] = min(state["cursor"][5],
+                                     max(0, len(items) - 1))
+            state["cache_loading"] = False
+
+        threading.Thread(target=load, daemon=True).start()
+
     def refresh_history():
         state["history_items"] = list_history(history_path)
         state["cursor"][3] = min(state["cursor"][3],
@@ -1319,8 +1492,12 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             base = state["trash_items"] or []
         elif tab == 2:
             base = state["apps"] or []
-        else:
+        elif tab == 3:
             base = state["history_items"] or []
+        elif tab == 4:
+            base = state["docker_items"] or []
+        else:
+            base = state["cache_items"] or []
         return sort_items(filter_items(base, state["filter"][tab]),
                           state["sort"][tab])
 
@@ -1408,10 +1585,13 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             return True
         # 앱 목록 로딩 중에는 커서 이동·선택·삭제를 막는다
         # (탭 이동과 종료는 허용)
-        if (state["tab"] == 2 and state["apps_loading"]
+        if ((state["tab"] == 2 and state["apps_loading"])
+                or (state["tab"] == 4 and state["docker_loading"])
+                or (state["tab"] == 5 and state["cache_loading"])) \
                 and key not in (ord("1"), ord("2"), ord("3"), ord("4"),
-                                9, 260, 261, ord("q"), ord("U"))):
-            state["status"] = "앱 목록 불러오는 중입니다. 잠시만 기다려주세요"
+                                ord("5"), ord("6"), 9, 260, 261,
+                                ord("q"), ord("U")):
+            state["status"] = "목록 불러오는 중입니다. 잠시만 기다려주세요"
             return True
 
         tab = state["tab"]
@@ -1441,10 +1621,11 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             state["cursor"][tab] = 0
             state["status"] = f"정렬: {SORT_MODES[state['sort'][tab]]}"
         if key == 9 or key == curses.KEY_RIGHT:  # Tab / →
-            state["tab"] = (tab + 1) % 4
+            state["tab"] = (tab + 1) % 6
         elif key == curses.KEY_BTAB or key == curses.KEY_LEFT:
-            state["tab"] = (tab - 1) % 4
-        elif key in (ord("1"), ord("2"), ord("3"), ord("4")):
+            state["tab"] = (tab - 1) % 6
+        elif key in (ord("1"), ord("2"), ord("3"), ord("4"),
+                     ord("5"), ord("6")):
             state["tab"] = key - ord("1")
         elif key in (curses.KEY_DOWN, ord("j")):
             state["cursor"][tab] = min(cursor + 1, max(0, len(items) - 1))
@@ -1461,8 +1642,12 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 refresh_trash()
             elif tab == 2:
                 refresh_apps()
-            else:
+            elif tab == 3:
                 refresh_history()
+            elif tab == 4:
+                refresh_docker()
+            else:
+                refresh_caches()
             state["status"] = "새로고침했습니다"
         elif key == ord("U"):
             if state["update"]:
@@ -1758,6 +1943,131 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                                                key=lambda x: -x["size"])],
                         title=f"휴지통으로 보낼 앱 {len(selected)}개 · "
                               f"{human_size(sum(a['size'] for a in selected))}")
+        elif tab == 4:
+            if key == ord(" "):
+                if items:
+                    name = items[cursor]["name"]
+                    if name in state["docker_selected"]:
+                        state["docker_selected"].discard(name)
+                    else:
+                        state["docker_selected"].add(name)
+                    state["cursor"][4] = min(cursor + 1, len(items) - 1)
+            elif key in (ord("A"), ord("a")) and items:
+                names = {i["name"] for i in items}
+                if names <= state["docker_selected"]:
+                    state["docker_selected"] -= names
+                else:
+                    state["docker_selected"] |= names
+            elif key in (ord("p"), ord("P")):
+                full = key == ord("P")
+
+                def do_prune(full=full):
+                    cmds = ([["docker", "system", "prune", "-a",
+                              "--volumes", "-f"]]
+                            if full else
+                            [["docker", "image", "prune", "-f"],
+                             ["docker", "volume", "prune", "-f"],
+                             ["docker", "builder", "prune", "-f"]])
+                    for cmd in cmds:
+                        log("실행: " + " ".join(cmd))
+                        try:
+                            result = subprocess.run(
+                                cmd, capture_output=True, text=True,
+                                timeout=600)
+                            out = (result.stdout or "").strip()
+                            for line in out.splitlines()[-3:]:
+                                log(line)
+                            if result.returncode != 0:
+                                err = (result.stderr or "").strip()
+                                log(f"실패: {err.splitlines()[-1] if err else ''}")
+                        except (OSError, subprocess.TimeoutExpired) as exc:
+                            log(f"실패: {exc}")
+                    state["status"] = "도커 prune 완료"
+                    refresh_docker()
+                confirm(
+                    "사용하지 않는 이미지·볼륨·빌드 캐시를 모두 "
+                    "지울까요? 되돌릴 수 없습니다."
+                    if full else
+                    "이름 없는 이미지와 사용하지 않는 볼륨·빌드 캐시를 "
+                    "지울까요? 되돌릴 수 없습니다.",
+                    do_prune)
+            elif key in (ord("d"), ord("D"), ord("x")) and items:
+                force = key in (ord("D"), ord("x"))
+                targets = [i for i in items
+                           if i["name"] in state["docker_selected"]]
+                if not targets:
+                    targets = [items[cursor]]
+
+                def delete_targets(targets=targets, force=force):
+                    for i in targets:
+                        log(f"{i['category']} 삭제 중: {i['name']}")
+                    done, failed = delete_docker(targets, force)
+                    for name, err in failed:
+                        log(f"실패 {name}: {err}")
+                    state["status"] = (
+                        f"도커 {done}개 삭제"
+                        + (f", {len(failed)}개 실패" if failed else ""))
+                    record_events(
+                        [("영구 삭제", i["name"], "docker", i["size"])
+                         for i in targets[:done]], history_path)
+                    refresh_docker()
+                confirm(
+                    f"도커 항목 {len(targets)}개를 "
+                    + ("강제 삭제할까요? 되돌릴 수 없습니다."
+                       if force else "삭제할까요? 되돌릴 수 없습니다."),
+                    delete_targets,
+                    lines=[(i["name"], i["size"], i["category"])
+                           for i in targets],
+                    title=f"삭제할 도커 항목 {len(targets)}개")
+        elif tab == 5:
+            if key == ord(" "):
+                if items:
+                    path = str(items[cursor]["path"])
+                    if path in state["cache_selected"]:
+                        state["cache_selected"].discard(path)
+                    else:
+                        state["cache_selected"].add(path)
+                    state["cursor"][5] = min(cursor + 1, len(items) - 1)
+            elif key in (ord("A"), ord("a")) and items:
+                paths = {str(i["path"]) for i in items}
+                if paths <= state["cache_selected"]:
+                    state["cache_selected"] -= paths
+                else:
+                    state["cache_selected"] |= paths
+            elif key in (ord("d"), ord("D"), ord("x")) and items:
+                permanent = key in (ord("D"), ord("x"))
+                targets = [i for i in items
+                           if str(i["path"]) in state["cache_selected"]]
+                if not targets:
+                    targets = [items[cursor]]
+
+                def delete_caches(targets=targets, permanent=permanent):
+                    for i in targets:
+                        log(f"캐시 삭제 중: {i['name']} "
+                            f"({human_size(i['size'])})")
+                    if permanent:
+                        done, failed = delete_permanently(
+                            [(i["path"], i["size"]) for i in targets],
+                            history_path)
+                    else:
+                        moved, failed = move_to_trash(
+                            [i["path"] for i in targets],
+                            history_path=history_path, trash_dir=trash_dir)
+                        done = len(moved)
+                    for f in failed:
+                        log(f"실패 {f['path']}: {f['error']}")
+                    state["status"] = (
+                        f"캐시 {done}개 삭제"
+                        + (f", {len(failed)}개 실패" if failed else ""))
+                    refresh_caches()
+                confirm(
+                    f"캐시 {len(targets)}개를 "
+                    + ("영구 삭제할까요?" if permanent
+                       else "휴지통으로 보낼까요?"),
+                    delete_caches,
+                    lines=[(i["name"], i["size"], i["location"])
+                           for i in targets],
+                    title=f"삭제할 캐시 {len(targets)}개")
         # 탭을 처음 열면 목록을 불러온다
         if state["tab"] == 1 and state["trash_items"] is None:
             refresh_trash()
@@ -1765,6 +2075,10 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             refresh_apps()
         if state["tab"] == 3 and state["history_items"] is None:
             refresh_history()
+        if state["tab"] == 4 and state["docker_items"] is None:
+            refresh_docker()
+        if state["tab"] == 5 and state["cache_items"] is None:
+            refresh_caches()
         return True
 
     def handle_key(key):
@@ -1807,8 +2121,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     except curses.error:
                         pass
 
-            titles = ["1 다운로드 정리", "2 휴지통 관리", "3 앱 정리",
-                      "4 히스토리"]
+            titles = ["1 다운로드", "2 휴지통", "3 앱", "4 히스토리",
+                      "5 도커", "6 캐시"]
             header = "  ".join(
                 f"[{t}]" if i == tab else f" {t} "
                 for i, t in enumerate(titles))
@@ -1921,7 +2235,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     for a in items]
                 footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 선택 · Enter 휴지통으로 · d 정식 삭제 · D 영구 정식 삭제 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
-            else:
+            elif tab == 3:
                 stats = history_stats(history_path)
                 summary = " · ".join(
                     f"{action} {count}개({human_size(total)})"
@@ -1945,6 +2259,59 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                          16, "left")]), False, i["size"])
                     for i in items]
                 footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · "
+                          "g 새로고침 · Tab 탭 이동 · q 종료")
+            elif tab == 4:
+                images = [i for i in items if i["kind"] == "image"]
+                volumes = [i for i in items if i["kind"] == "volume"]
+                put(2, f"이미지 {len(images)}개 "
+                       f"({human_size(sum(i['size'] for i in images))}) · "
+                       f"볼륨 {len(volumes)}개 "
+                       f"({human_size(sum(i['size'] for i in volumes))}) · "
+                       f"선택 {len(state['docker_selected'])}개"
+                       + (" · ⏳ 불러오는 중..."
+                          if state["docker_loading"] else ""))
+                put(3, "스페이스 선택 · d 삭제 · D/x 강제 삭제 · p prune · P 전체 prune "
+                       "(사용 중인 이미지는 강제 삭제 필요)")
+                name_w = max(24, width - 48)
+                columns = [("선택", 4, "left"), ("이름", name_w, "left"),
+                           ("종류", 8, "left"), ("크기", 10, "right"),
+                           ("상세", 14, "left")]
+                rows = [
+                    (_table_row([
+                        ("[x]" if i["name"] in state["docker_selected"]
+                         else "[ ]", 4, "left"),
+                        (i["name"], name_w, "left"),
+                        (i["category"], 8, "left"),
+                        (human_size(i["size"]), 10, "right"),
+                        (i["detail"], 14, "left")]), False, i["size"])
+                    for i in items]
+                footer = ("↑↓/jk 이동 · 스페이스 선택 · A 전체 선택 · "
+                          "d 삭제 · D 강제 삭제 · / 검색 · s 정렬 · "
+                          "g 새로고침 · Tab 탭 이동 · q 종료")
+            elif tab == 5:
+                put(2, f"캐시 {len(items)}개 · 전체 "
+                       f"{human_size(sum(i['size'] for i in items))} · "
+                       f"선택 {len(state['cache_selected'])}개"
+                       + (" · ⏳ 불러오는 중..."
+                          if state["cache_loading"] else ""))
+                put(3, "~/Library/Caches와 ~/.cache · 스페이스 선택 · "
+                       "d 휴지통으로 · D/x 영구 삭제")
+                name_w = max(24, width - 52)
+                columns = [("선택", 4, "left"), ("이름", name_w, "left"),
+                           ("크기", 10, "right"), ("수정일", 10, "left"),
+                           ("위치", 18, "left")]
+                rows = [
+                    (_table_row([
+                        ("[x]" if str(i["path"])
+                         in state["cache_selected"] else "[ ]", 4, "left"),
+                        (i["name"], name_w, "left"),
+                        (human_size(i["size"]), 10, "right"),
+                        (datetime.fromtimestamp(i["mtime"])
+                         .strftime("%Y-%m-%d"), 10, "left"),
+                        (i["location"], 18, "left")]), False, i["size"])
+                    for i in items]
+                footer = ("↑↓/jk 이동 · 스페이스 선택 · A 전체 선택 · "
+                          "d 삭제 · D 영구 삭제 · / 검색 · s 정렬 · "
                           "g 새로고침 · Tab 탭 이동 · q 종료")
 
             # 정렬 중인 열 헤더에 방향 화살표
