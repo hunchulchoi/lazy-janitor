@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.17.0"
+VERSION = "1.17.1"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -1359,6 +1359,14 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 state["status"] = "취소했습니다"
             return True
 
+        # 앱 목록 로딩 중에는 커서 이동·선택·삭제를 막는다
+        # (탭 이동과 종료는 허용)
+        if (state["tab"] == 2 and state["apps_loading"]
+                and key not in (ord("1"), ord("2"), ord("3"), ord("4"),
+                                9, 260, 261, ord("q"), ord("U"))):
+            state["status"] = "앱 목록 불러오는 중입니다. 잠시만 기다려주세요"
+            return True
+
         tab = state["tab"]
         items = current_list()
         cursor = state["cursor"][tab]
@@ -1809,7 +1817,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 put(2, f"앱 {len(items)}개 · "
                        f"{human_size(sum(a['size'] for a in items))} · "
                        f"선택 {len(state['app_selected'])}개"
-                       + (" · 불러오는 중..." if state["apps_loading"]
+                       + (" · ⏳ 불러오는 중..." if state["apps_loading"]
                           else ""))
                 put(3, "Enter: 앱만 휴지통으로 · d: 관련 파일까지 정식 삭제 (brew 앱은 brew uninstall)")
                 name_w = max(20, width - 62)
