@@ -46,7 +46,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -135,6 +135,9 @@ def size_tier(size: int) -> int:
     if size >= 10 * 1024 ** 2:
         return 1
     return 0
+
+
+PERMISSION_HINT = "접근 권한이 없습니다 — 시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한에서 터미널을 허용하세요"
 
 
 def display_name(name) -> str:
@@ -346,7 +349,11 @@ def empty_trash(trash_dir: Path = None, older_than_days: int = None,
     now = time.time() if now is None else now
     cutoff = None if older_than_days is None else now - older_than_days * 86400
     deleted, freed, failed = 0, 0, []
-    for item in list_trash(trash_dir):
+    try:
+        trash_items = list_trash(trash_dir)
+    except PermissionError:
+        return 0, 0, [str(trash_dir)]
+    for item in trash_items:
         if cutoff is not None and item["mtime"] >= cutoff:
             continue
         path = item["path"]
@@ -891,20 +898,33 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 if i["category"] not in state["dl_disabled_categories"]]
 
     def refresh_downloads():
-        state["dl_items"] = scan(
-            root,
-            exclude_recent_days=7 if state["dl_recent"] else 0,
-            trash_installer_days=30 if state["dl_trash_installers"] else 0)
+        try:
+            state["dl_items"] = scan(
+                root,
+                exclude_recent_days=7 if state["dl_recent"] else 0,
+                trash_installer_days=30 if state["dl_trash_installers"]
+                else 0)
+        except PermissionError:
+            state["dl_items"] = []
+            state["status"] = f"다운로드 폴더 {PERMISSION_HINT}"
         state["cursor"][0] = min(state["cursor"][0],
                                  max(0, len(dl_visible()) - 1))
 
     def refresh_trash():
-        state["trash_items"] = list_trash(trash_dir)
+        try:
+            state["trash_items"] = list_trash(trash_dir)
+        except PermissionError:
+            state["trash_items"] = []
+            state["status"] = f"휴지통 {PERMISSION_HINT}"
         state["cursor"][1] = min(state["cursor"][1],
                                  max(0, len(state["trash_items"]) - 1))
 
     def refresh_apps():
-        state["apps"] = list_apps(app_dirs)
+        try:
+            state["apps"] = list_apps(app_dirs)
+        except PermissionError:
+            state["apps"] = []
+            state["status"] = f"앱 폴더 {PERMISSION_HINT}"
         state["app_selected"] = set()
         state["cursor"][2] = min(state["cursor"][2],
                                  max(0, len(state["apps"]) - 1))
@@ -1399,8 +1419,12 @@ def main(argv=None):
         print(f"{restored}개 되돌림, {len(failed)}개 실패")
         return 0
     if args.dry_run or args.apply:
-        items = scan(root, exclude_recent_days=args.recent_days,
-                     trash_installer_days=args.trash_installer_days)
+        try:
+            items = scan(root, exclude_recent_days=args.recent_days,
+                         trash_installer_days=args.trash_installer_days)
+        except PermissionError:
+            print(f"다운로드 폴더 {PERMISSION_HINT}")
+            return 1
         for item in items:
             dest = ("휴지통" if item["action"] == "trash"
                     else f"{DEST_ROOT_NAME}/{item['category']}/")
