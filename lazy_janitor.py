@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import unicodedata
 import time
 import urllib.request
 from datetime import datetime
@@ -45,7 +46,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -93,6 +94,10 @@ def run_self_update() -> bool:
     print("brew upgrade lazy-janitor 중...")
     result = subprocess.run(["brew", "upgrade", "lazy-janitor"], check=False)
     return result.returncode == 0
+
+
+def display_name(name) -> str:
+    return unicodedata.normalize("NFC", str(name))
 
 
 def trash_dir_default() -> Path:
@@ -335,7 +340,7 @@ def list_apps(app_dirs=None):
             except OSError:
                 continue
             apps.append({
-                "name": entry.stem,
+                "name": display_name(entry.stem),
                 "path": entry,
                 "size": path_size(entry),
                 "mtime": mtime,
@@ -592,7 +597,7 @@ loadDownloads();
 
 def _item_json(item):
     return {
-        "name": item["path"].name,
+        "name": display_name(item["path"].name),
         "category": item.get("category", ""),
         "size": item["size"],
         "size_label": human_size(item["size"]),
@@ -656,7 +661,7 @@ def make_handler(root, trash_dir, app_dirs, history_path, token, server_ref):
                     "old_count": len(old),
                     "old_label": human_size(sum(i["size"] for i in old)),
                     "items": [{
-                        "name": i["path"].name,
+                        "name": display_name(i["path"].name),
                         "size_label": human_size(i["size"]),
                         "modified": datetime.fromtimestamp(
                             i["mtime"]).strftime("%Y-%m-%d"),
@@ -775,6 +780,21 @@ def _pad(text: str, width: int) -> str:
     while _display_width(text) > width:
         text = text[:-1]
     return text + " " * (width - _display_width(text))
+
+
+def _cell(text, width: int, align: str = "left") -> str:
+    text = display_name(text)
+    if _display_width(text) > width:
+        while text and _display_width(text) > width - 1:
+            text = text[:-1]
+        text += "…"
+    gap = width - _display_width(text)
+    return (" " * gap + text) if align == "right" else (text + " " * gap)
+
+
+def _table_row(cells) -> str:
+    """cells: [(텍스트, 너비, 정렬)] — 열 사이 두 칸."""
+    return "  ".join(_cell(text, w, a) for text, w, a in cells)
 
 
 def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
@@ -1070,11 +1090,20 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                        "30일 지난 설치파일은 휴지통으로(t)"
                        + ("  · 종류 필터 켜짐(스페이스로 해제)"
                           if state["dl_disabled_categories"] else ""))
+                name_w = max(24, width - 62)
+                columns = [("파일명", name_w, "left"), ("종류", 10, "left"),
+                           ("크기", 10, "right"), ("수정일", 10, "left"),
+                           ("이동 위치", 16, "left")]
                 rows = [
-                    (f"{i['path'].name}  [{i['category']}]  "
-                     f"{human_size(i['size'])}  "
-                     f"{datetime.fromtimestamp(i['mtime']).strftime('%Y-%m-%d')}  "
-                     f"-> {'휴지통' if i['action'] == 'trash' else DEST_ROOT_NAME + '/' + i['category'] + '/'}",
+                    (_table_row([
+                        (i["path"].name, name_w, "left"),
+                        (i["category"], 10, "left"),
+                        (human_size(i["size"]), 10, "right"),
+                        (datetime.fromtimestamp(i["mtime"])
+                         .strftime("%Y-%m-%d"), 10, "left"),
+                        ("휴지통" if i["action"] == "trash"
+                         else DEST_ROOT_NAME + "/" + i["category"] + "/",
+                         16, "left")]),
                      i["action"] == "trash")
                     for i in items]
                 footer = ("↑↓/jk 이동 · 스페이스 종류만 보기 · a/Enter 정리 실행 · "
@@ -1087,10 +1116,17 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                        f"30일 지난 것 {len(old)}개 "
                        f"({human_size(sum(i['size'] for i in old))})")
                 put(3, "날짜는 휴지통에 넣은 날이 아니라 파일 수정일 기준입니다.")
+                name_w = max(24, width - 42)
+                columns = [("파일명", name_w, "left"), ("크기", 10, "right"),
+                           ("수정일", 10, "left"), ("지난 일수", 10, "right")]
                 rows = [
-                    (f"{i['path'].name}  {human_size(i['size'])}  "
-                     f"{datetime.fromtimestamp(i['mtime']).strftime('%Y-%m-%d')}  "
-                     f"{int((now - i['mtime']) // 86400)}일 지남", False)
+                    (_table_row([
+                        (i["path"].name, name_w, "left"),
+                        (human_size(i["size"]), 10, "right"),
+                        (datetime.fromtimestamp(i["mtime"])
+                         .strftime("%Y-%m-%d"), 10, "left"),
+                        (f"{int((now - i['mtime']) // 86400)}일",
+                         10, "right")]), False)
                     for i in items]
                 footer = ("↑↓/jk 이동 · e 30일 지난 것만 비우기 · E 전체 비우기 · "
                           "g 새로고침 · Tab 탭 이동 · q 종료")
@@ -1099,22 +1135,32 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                        f"{human_size(sum(a['size'] for a in items))} (크기순) · "
                        f"선택 {len(state['app_selected'])}개")
                 put(3, "앱을 휴지통으로 보내도 설정 파일은 남습니다.")
+                name_w = max(20, width - 58)
+                columns = [("선택", 4, "left"), ("앱 이름", name_w, "left"),
+                           ("크기", 10, "right"), ("수정일", 10, "left"),
+                           ("위치", 18, "left")]
                 rows = [
-                    (f"[{'x' if str(a['path']) in state['app_selected'] else ' '}] "
-                     f"{a['name']}  {human_size(a['size'])}  "
-                     f"{datetime.fromtimestamp(a['mtime']).strftime('%Y-%m-%d')}  "
-                     f"{a['location']}", False)
+                    (_table_row([
+                        ("[x]" if str(a["path"]) in state["app_selected"]
+                         else "[ ]", 4, "left"),
+                        (a["name"], name_w, "left"),
+                        (human_size(a["size"]), 10, "right"),
+                        (datetime.fromtimestamp(a["mtime"])
+                         .strftime("%Y-%m-%d"), 10, "left"),
+                        (a["location"], 18, "left")]), False)
                     for a in items]
                 footer = ("↑↓/jk 이동 · 스페이스 선택 · a/Enter 선택한 앱 휴지통으로 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
 
             list_top, list_bottom = 5, height - 3
-            visible = max(1, list_bottom - list_top)
+            put(list_top, "  " + _table_row(columns),
+                curses.A_BOLD | curses.A_UNDERLINE)
+            visible = max(1, list_bottom - list_top - 1)
             start = 0
             if cursor >= visible:
                 start = cursor - visible + 1
             if not rows:
-                put(list_top, "  (항목 없음)")
+                put(list_top + 1, "  (항목 없음)")
             for offset, (text, is_trash) in enumerate(
                     rows[start:start + visible]):
                 index = start + offset
@@ -1122,7 +1168,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 if is_trash and index != cursor:
                     attr = curses.color_pair(2)
                 marker = "> " if index == cursor else "  "
-                put(list_top + offset, marker + text, attr)
+                put(list_top + 1 + offset, marker + text, attr)
 
             if state["confirm"] is not None:
                 put(height - 2, state["confirm"][0] + "  [y/N]",
@@ -1187,7 +1233,7 @@ def main(argv=None):
         for item in items:
             dest = ("휴지통" if item["action"] == "trash"
                     else f"{DEST_ROOT_NAME}/{item['category']}/")
-            print(f"{item['path'].name} -> {dest}")
+            print(f"{display_name(item['path'].name)} -> {dest}")
         print(f"대상 {len(items)}개")
         if args.apply and items:
             moved, failed = apply_plan(root, items)
