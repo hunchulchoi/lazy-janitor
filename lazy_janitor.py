@@ -47,7 +47,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -989,6 +989,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "dl_recent": True,
         "dl_trash_installers": True,
         "dl_disabled_categories": set(),
+        "dl_selected": set(),
         "dl_items": [],
         "trash_items": None,
         "apps": None,
@@ -1021,6 +1022,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         except PermissionError:
             state["dl_items"] = []
             state["status"] = f"다운로드 폴더 {PERMISSION_HINT}"
+        state["dl_selected"] &= {str(i["path"])
+                                  for i in state["dl_items"]}
         state["cursor"][0] = min(state["cursor"][0],
                                  max(0, len(dl_visible()) - 1))
 
@@ -1167,10 +1170,20 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 state["dl_trash_installers"] = not state["dl_trash_installers"]
                 refresh_downloads()
             elif key == ord(" ") and items:
+                path = str(items[cursor]["path"])
+                if path in state["dl_selected"]:
+                    state["dl_selected"].discard(path)
+                else:
+                    state["dl_selected"].add(path)
+                state["cursor"][0] = min(cursor + 1, len(items) - 1)
+            elif key == ord("A") and items:
+                visible_paths = {str(i["path"]) for i in items}
+                if visible_paths <= state["dl_selected"]:
+                    state["dl_selected"] -= visible_paths
+                else:
+                    state["dl_selected"] |= visible_paths
+            elif key == ord("f") and items:
                 category = items[cursor]["category"]
-                # 종류 전체를 끄면 목록에서 사라지므로, 다시 켜는 건
-                # 꺼진 종류 표시줄에서 같은 키를 눌러야 한다. 대신 여기서는
-                # 선택한 종류만 남기는 토글로 동작한다.
                 if state["dl_disabled_categories"]:
                     state["dl_disabled_categories"] = set()
                 else:
@@ -1179,10 +1192,39 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     state["dl_disabled_categories"] = (
                         all_categories - {category})
                 state["cursor"][0] = 0
+            elif key == ord("d") and items:
+                targets = [i for i in items
+                           if str(i["path"]) in state["dl_selected"]]
+                if not targets:
+                    targets = [items[cursor]]
+
+                def delete_selected(targets=targets):
+                    moved, failed = move_to_trash(
+                        [i["path"] for i in targets],
+                        history_path=history_path, trash_dir=trash_dir)
+                    state["status"] = (
+                        f"{len(moved)}개 휴지통으로 이동"
+                        + (f", {len(failed)}개 실패" if failed else "")
+                        + " (u로 되돌리기 가능)")
+                    refresh_downloads()
+                confirm(
+                    f"파일 {len(targets)}개를 휴지통으로 보낼까요?",
+                    delete_selected,
+                    lines=[(i["path"].name, i["size"], "휴지통으로 삭제")
+                           for i in sorted(targets,
+                                           key=lambda x: -x["size"])],
+                    title=f"삭제할 목록 {len(targets)}개 · "
+                          f"{human_size(sum(i['size'] for i in targets))}")
             elif key in (ord("a"), 10, 13) and items:
+                selected = [i for i in items
+                            if str(i["path"]) in state["dl_selected"]]
+                if selected:
+                    items = selected
                 trash_count = sum(1 for i in items
                                   if i["action"] == "trash")
-                message = f"파일 {len(items)}개를 종류별 폴더로 옮길까요?"
+                message = (f"선택한 파일 {len(items)}개를 종류별 폴더로 "
+                           "옮길까요?" if selected else
+                           f"파일 {len(items)}개를 종류별 폴더로 옮길까요?")
                 if trash_count:
                     message += (f" 이 중 오래된 설치파일 {trash_count}개는 "
                                 "휴지통으로 갑니다.")
@@ -1396,7 +1438,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
 
             if tab == 0:
                 trash_count = sum(1 for i in items if i["action"] == "trash")
-                put(2, f"{root} · 정리 대상 {len(items)}개 · "
+                put(2, f"{root} · 정리 대상 {len(items)}개"
+                       + (f" · 선택 {len(state['dl_selected'])}개"
+                          if state["dl_selected"] else "") + " · "
                        f"{human_size(sum(i['size'] for i in items))}"
                        + (f" · 휴지통행 {trash_count}개" if trash_count else ""))
                 put(3, f"[{'x' if state['dl_recent'] else ' '}] 최근 7일 제외(r)  "
@@ -1404,12 +1448,15 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                        "30일 지난 설치파일은 휴지통으로(t)"
                        + ("  · 종류 필터 켜짐(스페이스로 해제)"
                           if state["dl_disabled_categories"] else ""))
-                name_w = max(24, width - 62)
-                columns = [("파일명", name_w, "left"), ("종류", 10, "left"),
+                name_w = max(24, width - 68)
+                columns = [("선택", 4, "left"),
+                           ("파일명", name_w, "left"), ("종류", 10, "left"),
                            ("크기", 10, "right"), ("수정일", 10, "left"),
                            ("이동 위치", 16, "left")]
                 rows = [
                     (_table_row([
+                        ("[x]" if str(i["path"]) in state["dl_selected"]
+                         else "[ ]", 4, "left"),
                         (i["path"].name, name_w, "left"),
                         (i["category"], 10, "left"),
                         (human_size(i["size"]), 10, "right"),
@@ -1420,7 +1467,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                          16, "left")]),
                      i["action"] == "trash", i["size"])
                     for i in items]
-                footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 종류만 보기 · a/Enter 정리 실행 · "
+                footer = ("↑↓/jk 이동 · 스페이스 선택 · A 전체 선택 · d 삭제 · Enter 정리 · / 검색 · s 정렬 · f 종류만 보기 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
             elif tab == 1:
                 now = time.time()
@@ -1435,6 +1482,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                            ("수정일", 10, "left"), ("지난 일수", 10, "right")]
                 rows = [
                     (_table_row([
+                        ("[x]" if str(i["path"]) in state["dl_selected"]
+                         else "[ ]", 4, "left"),
                         (i["path"].name, name_w, "left"),
                         (human_size(i["size"]), 10, "right"),
                         (datetime.fromtimestamp(i["mtime"])
@@ -1477,7 +1526,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         6: ("마지막 사용", "▲")}[state["sort"][tab]]
             columns = [
                 (title + sort_col[1]
-                 if (sort_col[0] == 0 and idx == (1 if tab == 2 else 0))
+                 if (sort_col[0] == 0 and idx == (0 if tab == 1 else 1))
                  or title == sort_col[0] else title, w, a)
                 for idx, (title, w, a) in enumerate(columns)]
             list_top, list_bottom = 5, height - 3
