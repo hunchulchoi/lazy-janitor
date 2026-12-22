@@ -13,6 +13,7 @@
 import argparse
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -46,7 +47,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -395,6 +396,78 @@ def list_apps(app_dirs=None):
                 "location": str(base),
             })
     return sorted(apps, key=lambda a: a["size"], reverse=True)
+
+
+
+def app_bundle_id(app_path: Path):
+    plist = app_path / "Contents" / "Info.plist"
+    try:
+        with open(plist, "rb") as fh:
+            return plistlib.load(fh).get("CFBundleIdentifier")
+    except Exception:
+        return None
+
+
+# 앱 삭제 시 함께 치우는 사용자 라이브러리 위치
+LEFTOVER_DIRS = [
+    "Application Support", "Caches", "Preferences", "Containers",
+    "Group Containers", "Saved Application State", "LaunchAgents",
+    "Logs", "WebKit", "HTTPStorages", "Cookies",
+]
+
+
+def find_app_leftovers(app_path: Path, home: Path = None):
+    """앱 관련 파일(설정·캐시·컨테이너 등)을 찾아 [(경로, 크기)]로 돌려준다.
+
+    번들 ID나 앱 이름과 정확히 맞거나 그걸로 시작하는 항목만 고른다.
+    """
+    home = Path.home() if home is None else home
+    bundle_id = app_bundle_id(app_path)
+    names = {display_name(app_path.stem)}
+    if bundle_id:
+        names.add(bundle_id)
+    found = []
+    for sub in LEFTOVER_DIRS:
+        base = home / "Library" / sub
+        if not base.is_dir():
+            continue
+        try:
+            entries = list(base.iterdir())
+        except PermissionError:
+            continue
+        for entry in entries:
+            entry_name = display_name(entry.name)
+            stem = entry_name
+            for suffix in (".plist", ".savedState", ".binarycookies"):
+                if stem.endswith(suffix):
+                    stem = stem[: -len(suffix)]
+            if any(stem == n or stem.startswith(n + ".")
+                   or stem.startswith(n + "-") or entry_name == n
+                   for n in names):
+                found.append((entry, path_size(entry)))
+    return sorted(found, key=lambda x: -x[1])
+
+
+def detect_brew_cask(app_path: Path, caskroom: Path = None):
+    """Homebrew cask로 설치된 앱이면 토큰을 돌려준다."""
+    roots = ([caskroom] if caskroom else
+             [Path("/opt/homebrew/Caskroom"),
+              Path("/usr/local/Caskroom")])
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            tokens = list(root.iterdir())
+        except PermissionError:
+            continue
+        for token_dir in tokens:
+            try:
+                for version_dir in token_dir.iterdir():
+                    if (version_dir / app_path.name).exists():
+                        return token_dir.name
+            except (PermissionError, NotADirectoryError):
+                continue
+    return None
 
 
 def human_size(size: int) -> str:
@@ -1148,6 +1221,62 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 else:
                     state["app_selected"].add(path)
                 state["cursor"][2] = min(cursor + 1, len(items) - 1)
+            elif key == ord("d") and items:
+                selected = [a for a in items
+                            if str(a["path"]) in state["app_selected"]]
+                if not selected:
+                    selected = [items[cursor]]
+                plan = []   # (앱, cask 토큰 or None, 관련 파일 목록)
+                lines = []
+                for a in selected:
+                    token = detect_brew_cask(a["path"])
+                    leftovers = [] if token else find_app_leftovers(a["path"])
+                    plan.append((a, token, leftovers))
+                    lines.append((a["name"] + ".app", a["size"],
+                                  f"brew uninstall --cask {token}"
+                                  if token else "앱 본체"))
+                    for path, size in leftovers:
+                        lines.append(
+                            (str(path).replace(str(Path.home()), "~"),
+                             size, "관련 파일"))
+                total = sum(size for _, size, _ in lines)
+                brew_count = sum(1 for _, token, _ in plan if token)
+
+                def uninstall(plan=plan, brew_count=brew_count):
+                    done, failed = 0, []
+                    trash_paths = []
+                    for a, token, leftovers in plan:
+                        if token:
+                            result = subprocess.run(
+                                ["brew", "uninstall", "--cask", token],
+                                capture_output=True, text=True)
+                            if result.returncode == 0:
+                                done += 1
+                            else:
+                                failed.append(a["name"])
+                        else:
+                            trash_paths.append(a["path"])
+                            trash_paths.extend(p for p, _ in leftovers)
+                    if trash_paths:
+                        moved, move_failed = move_to_trash(
+                            trash_paths, history_path=history_path,
+                            trash_dir=trash_dir)
+                        if not move_failed:
+                            done += len(plan) - brew_count
+                        failed.extend(f["path"] for f in move_failed)
+                    state["status"] = (
+                        f"정식 삭제 {done}개 앱"
+                        + (f", {len(failed)}개 실패" if failed else "")
+                        + " (휴지통행은 u로 되돌리기 가능)")
+                    refresh_apps()
+                confirm(
+                    f"앱 {len(selected)}개를 관련 파일까지 정식 삭제할까요? "
+                    + (f"brew 앱 {brew_count}개는 brew uninstall로 지워져 "
+                       "되돌릴 수 없습니다. " if brew_count else "")
+                    + "나머지는 휴지통으로 가서 되돌릴 수 있습니다.",
+                    uninstall, lines=lines,
+                    title=f"정식 삭제할 목록 · 앱 {len(selected)}개 · "
+                          f"총 {human_size(total)}")
             elif key in (ord("a"), 10, 13):
                 selected = [a for a in items
                             if str(a["path"]) in state["app_selected"]]
@@ -1278,7 +1407,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 put(2, f"앱 {len(items)}개 · "
                        f"{human_size(sum(a['size'] for a in items))} (크기순) · "
                        f"선택 {len(state['app_selected'])}개")
-                put(3, "앱을 휴지통으로 보내도 설정 파일은 남습니다.")
+                put(3, "Enter: 앱만 휴지통으로 · d: 관련 파일까지 정식 삭제 (brew 앱은 brew uninstall)")
                 name_w = max(20, width - 58)
                 columns = [("선택", 4, "left"), ("앱 이름", name_w, "left"),
                            ("크기", 10, "right"), ("수정일", 10, "left"),
@@ -1293,7 +1422,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                          .strftime("%Y-%m-%d"), 10, "left"),
                         (a["location"], 18, "left")]), False, a["size"])
                     for a in items]
-                footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 선택 · a/Enter 선택한 앱 휴지통으로 · "
+                footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 선택 · Enter 휴지통으로 · d 정식 삭제 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
 
             # 정렬 중인 열 헤더에 방향 화살표
