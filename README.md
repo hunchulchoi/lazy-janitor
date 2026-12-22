@@ -1,5 +1,7 @@
 # 🦥 Lazy Janitor
 
+**한국어** · [English](README.en.md) · [日本語](README.ja.md)
+
 게으른 관리인. 맥의 다운로드 폴더, 휴지통, 앱, 도커, 캐시를 가끔
 몰아서 정리하는 작은 TUI 앱이다.
 
@@ -22,6 +24,10 @@ lazy-janitor
 brew로 업데이트한 뒤 다시 실행한다. `lazy-janitor --update`로도
 업데이트할 수 있고, `LAZY_JANITOR_NO_UPDATE_CHECK=1`이면 확인하지
 않는다.
+
+## 언어
+
+UI는 한국어·영어·일본어를 지원한다. 시스템 로케일을 따르고, `L` 키로 전환하며, `LAZY_JANITOR_LANG=en|ja|ko`로 지정할 수도 있다. 선택은 기억된다.
 
 ## 탭
 
@@ -52,6 +58,7 @@ brew로 업데이트한 뒤 다시 실행한다. `lazy-janitor --update`로도
 | `p` / `P` | (도커) prune / 전체 prune |
 | `u` | 마지막 이동 되돌리기 |
 | `U` | 새 버전 확인·업데이트 |
+| `L` | 언어 전환 (한국어 → English → 日本語) |
 | `g` | 새로고침 |
 | `/` | 검색 (Enter 적용, Esc 해제) |
 | `s` | 정렬 전환 (이름·크기·날짜·종류·안 쓴 지 오래된순) |

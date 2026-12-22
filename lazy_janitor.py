@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.29.0"
+VERSION = "1.30.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -159,6 +159,275 @@ def size_tier(size: int) -> int:
 
 PERMISSION_HINT = ("접근 권한이 없습니다 — o를 누르면 전체 디스크 "
                    "접근 권한 설정이 열립니다. 터미널을 허용하세요")
+
+
+
+# --- i18n: 한국어 원문을 영어/일본어로 바꿔 보여준다 ---
+# phrase: (english, japanese)
+TRANSLATIONS = {
+    "0 분석": ("0 Analyze", "0 分析"),
+    "1 다운로드": ("1 Downloads", "1 ダウンロード"),
+    "2 휴지통": ("2 Trash", "2 ゴミ箱"),
+    "3 앱": ("3 Apps", "3 アプリ"),
+    "4 히스토리": ("4 History", "4 履歴"),
+    "5 도커": ("5 Docker", "5 Docker"),
+    "6 캐시": ("6 Cache", "6 キャッシュ"),
+    "디스크 전체": ("Disk", "ディスク全体"),
+    "남은 용량": ("Free", "空き容量"),
+    "새 버전": ("New version", "新しいバージョン"),
+    "있음 — U 눌러 업데이트하세요": ("available — press U to update",
+                                   "があります — Uで更新"),
+    "한글 입력 상태 — 키는 그대로 동작": ("Korean input — keys still work",
+                                        "韓国語入力 — キーはそのまま動作"),
+    "지울 만한 것들을 찾았어요": ("Found things you can clean up",
+                                "削除できそうなものが見つかりました"),
+    "분석 중": ("Analyzing", "分析中"),
+    "불러오는 중": ("Loading", "読み込み中"),
+    "선택 항목 약": ("Selected ≈", "選択項目 約"),
+    "확보": ("to reclaim", "確保"),
+    "Enter 자세히 보기 · 스페이스 선택 · ": ("Enter: details · Space: select · ",
+                                          "Enter: 詳細 · スペース: 選択 · "),
+    "c 선택 항목 정리 · 숫자 키로 다른 탭 이동":
+        ("c: clean selected · number keys switch tabs",
+         "c: 選択項目を整理 · 数字キーでタブ移動"),
+    "정리할 게 없어요. 깨끗합니다": ("Nothing to clean. All tidy",
+                                  "整理するものはありません。きれいです"),
+    "선택": ("Sel", "選択"),
+    "항목": ("Item", "項目"),
+    "예상 확보": ("Reclaim", "確保見込み"),
+    "설명": ("Detail", "説明"),
+    "이름": ("Name", "名前"),
+    "종류": ("Type", "種類"),
+    "크기": ("Size", "サイズ"),
+    "상세": ("Detail", "詳細"),
+    "파일명": ("File", "ファイル名"),
+    "수정일": ("Modified", "更新日"),
+    "이동 위치": ("Destination", "移動先"),
+    "마지막 사용": ("Last used", "最終使用"),
+    "날짜": ("Date", "日付"),
+    "동작": ("Action", "操作"),
+    "위치": ("Location", "場所"),
+    "기록 없음": ("No record", "記録なし"),
+    "일 전": ("d ago", "日前"),
+    "개": ("", "件"),
+    "휴지통 30일 지난 항목": ("Trash items older than 30 days",
+                            "ゴミ箱の30日以上前の項目"),
+    "다운로드 오래된 설치파일": ("Old installers in Downloads",
+                              "ダウンロードの古いインストーラ"),
+    "개발 캐시": ("Dev caches", "開発キャッシュ"),
+    "Maven 로컬 저장소": ("Maven local repository", "Mavenローカルリポジトリ"),
+    "큰 캐시 폴더": ("Large cache folders", "大きなキャッシュフォルダ"),
+    "180일 넘게 안 쓴 앱": ("Apps unused for 180+ days",
+                          "180日以上使っていないアプリ"),
+    "도커 prune": ("Docker prune", "Docker prune"),
+    "영구 삭제": ("Permanent delete", "完全削除"),
+    "휴지통으로": ("To Trash", "ゴミ箱へ"),
+    "다시 받음": ("re-downloads", "再ダウンロード"),
+    "빌드 캐시 영구 삭제": ("Delete build cache", "ビルドキャッシュを削除"),
+    "이름 없는 이미지·안 쓰는 볼륨·빌드 캐시":
+        ("Dangling images, unused volumes, build cache",
+         "名前なしイメージ・未使用ボリューム・ビルドキャッシュ"),
+    "앱 탭에서 확인": ("see Apps tab", "アプリタブで確認"),
+    "곳": (" places", "か所"),
+    "등": (" etc.", "など"),
+    "다운로드 전체": ("Downloads total", "ダウンロード全体"),
+    "정리 대상": ("To organize", "整理対象"),
+    "최근 7일 제외": ("Exclude last 7 days", "最近7日を除外"),
+    "30일 지난 설치파일은 휴지통으로": ("Installers 30+ days to Trash",
+                                     "30日以上前のインストーラはゴミ箱へ"),
+    "휴지통행": ("to Trash", "ゴミ箱行き"),
+    "종류 필터 켜짐(스페이스로 해제)": ("type filter on (Space to clear)",
+                                     "種類フィルタ有効(スペースで解除)"),
+    "휴지통 전체": ("Trash total", "ゴミ箱全体"),
+    "30일 지난 것": ("Older than 30 days", "30日以上前"),
+    "앱": ("Apps", "アプリ"),
+    "이미지": ("Images", "イメージ"),
+    "볼륨": ("Volumes", "ボリューム"),
+    "캐시": ("Cache", "キャッシュ"),
+    "전체": ("total", "全体"),
+    "사용 중인 이미지는 강제 삭제 필요": ("in-use images need force delete",
+                                       "使用中イメージは強制削除が必要"),
+    "스페이스 선택 · d 삭제 · D/x 강제 삭제 · p prune · P 전체 prune ":
+        ("Space select · d delete · D/x force · p prune · P full prune ",
+         "スペース選択 · d削除 · D/x強制 · p prune · P全体prune "),
+    "~/Library/Caches와 ~/.cache · 스페이스 선택 · ":
+        ("~/Library/Caches and ~/.cache · Space select · ",
+         "~/Library/Cachesと~/.cache · スペース選択 · "),
+    "d 휴지통으로 · D/x 영구 삭제": ("d to Trash · D/x permanent",
+                                   "d ゴミ箱へ · D/x 完全削除"),
+    "Enter: 앱만 휴지통으로 · d: 관련 파일까지 정식 삭제 (brew 앱은 brew uninstall)":
+        ("Enter: app to Trash · d: uninstall with files (brew apps via brew uninstall)",
+         "Enter: アプリのみゴミ箱へ · d: 関連ファイルごと削除 (brewアプリはbrew uninstall)"),
+    "크기 색: 노랑 10MB+ · 자홍 100MB+ · 빨강 1GB+":
+        ("Size colors: yellow 10MB+ · magenta 100MB+ · red 1GB+",
+         "サイズ色: 黄10MB+ · 紫100MB+ · 赤1GB+"),
+    "이동/이동/이동": ("", ""),
+    "↑↓/jk 이동 · 스페이스 선택 · A 전체 선택 · ":
+        ("↑↓/jk move · Space select · A select all · ",
+         "↑↓/jk移動 · スペース選択 · A全選択 · "),
+    "d 삭제 · D 강제 삭제 · / 검색 · s 정렬 · ":
+        ("d delete · D force · / search · s sort · ",
+         "d削除 · D強制 · /検索 · s並び替え · "),
+    "d 삭제 · D 영구 삭제 · / 검색 · s 정렬 · ":
+        ("d delete · D permanent · / search · s sort · ",
+         "d削除 · D完全削除 · /検索 · s並び替え · "),
+    "g 새로고침 · Tab 탭 이동 · q 종료":
+        ("g refresh · Tab switch tab · q quit",
+         "g更新 · Tabタブ移動 · q終了"),
+    "↑↓/jk 이동 · Enter 자세히 · 스페이스 선택 · ":
+        ("↑↓/jk move · Enter details · Space select · ",
+         "↑↓/jk移動 · Enter詳細 · スペース選択 · "),
+    "c 정리 · g 다시 분석 · Tab/숫자 탭 · q 종료":
+        ("c clean · g re-analyze · Tab/number tabs · q quit",
+         "c整理 · g再分析 · Tab/数字タブ · q終了"),
+    "항목 없음": ("no items", "項目なし"),
+    "검색": ("Search", "検索"),
+    "Esc 해제": ("Esc to clear", "Escで解除"),
+    "Enter 적용 · Esc 취소": ("Enter apply · Esc cancel",
+                             "Enter適用 · Escキャンセル"),
+    "로그": ("Log", "ログ"),
+    "종료": ("Quit", "終了"),
+    "Lazy Janitor를 종료할까요?": ("Quit Lazy Janitor?",
+                                  "Lazy Janitorを終了しますか?"),
+    "[y] 종료    [n/Esc] 취소": ("[y] Quit    [n/Esc] Cancel",
+                                "[y] 終了    [n/Esc] キャンセル"),
+    "[y] 실행    [n/Esc] 취소": ("[y] Run    [n/Esc] Cancel",
+                                "[y] 実行    [n/Esc] キャンセル"),
+    "[y] 업데이트    [n/Esc] 나중에": ("[y] Update    [n/Esc] Later",
+                                     "[y] 更新    [n/Esc] 後で"),
+    "[y] 강제 삭제    [n/Esc] 취소": ("[y] Force delete    [n/Esc] Cancel",
+                                    "[y] 強制削除    [n/Esc] キャンセル"),
+    "[Esc] 닫기": ("[Esc] Close", "[Esc] 閉じる"),
+    "[아무 키] 닫기": ("[any key] Close", "[任意のキー] 閉じる"),
+    "[스페이스] 선택  [A] 전체  [c] 선택한 것만 정리  ":
+        ("[Space] select  [A] all  [c] clean selected only  ",
+         "[スペース]選択  [A]全体  [c]選択したものだけ整理  "),
+    "버전 확인": ("Version check", "バージョン確認"),
+    "새 버전을 확인 중입니다...": ("Checking for a new version...",
+                                 "新しいバージョンを確認中..."),
+    "최신 버전입니다": ("You're on the latest version", "最新バージョンです"),
+    "가 있습니다. 지금 업데이트할까요?": (" is available. Update now?",
+                                        "があります。今すぐ更新しますか?"),
+    "새 버전 있음": ("Update available", "新しいバージョン"),
+    "지울 만한 것들을 찾고 있어요": ("Looking for things to clean up",
+                                  "削除できそうなものを探しています"),
+    "앱 목록 불러오는 중": ("Loading apps", "アプリ一覧を読み込み中"),
+    "앱 용량과 마지막 사용일을 확인하고 있어요":
+        ("Checking app sizes and last-used dates",
+         "アプリ容量と最終使用日を確認しています"),
+    "도커 불러오는 중": ("Loading Docker", "Dockerを読み込み中"),
+    "이미지와 볼륨을 확인하고 있어요": ("Checking images and volumes",
+                                     "イメージとボリュームを確認しています"),
+    "캐시 불러오는 중": ("Loading cache", "キャッシュを読み込み中"),
+    "캐시 폴더 용량을 재고 있어요": ("Measuring cache folders",
+                                   "キャッシュフォルダの容量を計測しています"),
+    "숫자 키로 다른 탭으로 갈 수 있어요":
+        ("Number keys switch to another tab", "数字キーで他のタブへ移動できます"),
+    "작업 중입니다": ("Working", "作業中です"),
+    "잠시만 기다려주세요": ("please wait", "少々お待ちください"),
+    "취소했습니다": ("Cancelled", "キャンセルしました"),
+    "새로고침했습니다": ("Refreshed", "更新しました"),
+    "검색 해제": ("Search cleared", "検索を解除しました"),
+    "캡스록이 켜져 있습니다": ("Caps Lock is on", "Caps Lockがオンです"),
+    "스페이스로 정리할 항목을 선택하세요":
+        ("Select items to clean with Space", "スペースで整理する項目を選択してください"),
+    "정리할 항목": ("Items to clean", "整理する項目"),
+    "선택한": ("Clean", "選択した"),
+    "개 항목을 정리할까요?": (" items?", "件を整理しますか?"),
+    "에서 선택한": (": clean", "から選択した"),
+    "개를 정리할까요?": (" items?", "件を整理しますか?"),
+    "정리 중": ("Cleaning", "整理中"),
+    "정리 완료 — 약": ("Done — about", "整理完了 — 約"),
+    "확보 예상": ("to be reclaimed", "確保見込み"),
+    "실패": ("Failed", "失敗"),
+    "삭제 중": ("Deleting", "削除中"),
+    "삭제할까요? 되돌릴 수 없습니다.": ("Delete? This cannot be undone.",
+                                     "削除しますか? 元に戻せません。"),
+    "강제 삭제할까요? 되돌릴 수 없습니다.":
+        ("Force delete? This cannot be undone.",
+         "強制削除しますか? 元に戻せません。"),
+    "도커 항목": ("Docker items", "Docker項目"),
+    "삭제할 도커 항목": ("Docker items to delete", "削除するDocker項目"),
+    "도커 삭제 실패": ("Docker delete failed", "Docker削除失敗"),
+    "개가 사용 중이라 삭제되지 않았습니다. 강제로 삭제할까요?":
+        (" item(s) are in use. Force delete?",
+         "件が使用中のため削除できませんでした。強制削除しますか?"),
+    "멈춘 컨테이너도 함께 지워집니다":
+        ("stopped containers will also be removed",
+         "停止中のコンテナも一緒に削除されます"),
+    "개를 강제 삭제합니다": (" items (force)", "件を強制削除します"),
+    "도커": ("Docker", "Docker"),
+    "개 삭제": (" deleted", "件削除"),
+    "개 실패": (" failed", "件失敗"),
+    "사용하지 않는 이미지·볼륨·빌드 캐시를 모두 지울까요? 되돌릴 수 없습니다.":
+        ("Delete all unused images, volumes and build cache? This cannot be undone.",
+         "未使用のイメージ・ボリューム・ビルドキャッシュをすべて削除しますか? 元に戻せません。"),
+    "이름 없는 이미지와 사용하지 않는 볼륨·빌드 캐시를 지울까요? 되돌릴 수 없습니다.":
+        ("Delete dangling images, unused volumes and build cache? This cannot be undone.",
+         "名前なしイメージと未使用ボリューム・ビルドキャッシュを削除しますか? 元に戻せません。"),
+    "도커 prune 완료": ("Docker prune done", "Docker prune完了"),
+    "실행": ("Run", "実行"),
+    "총": ("total", "合計"),
+    "스크롤": ("scroll", "スクロール"),
+    "문서": ("Documents", "ドキュメント"),
+    "동영상": ("Videos", "動画"),
+    "오디오": ("Audio", "オーディオ"),
+    "압축파일": ("Archives", "圧縮ファイル"),
+    "설치파일": ("Installers", "インストーラ"),
+    "개발": ("Dev", "開発"),
+    "폰트": ("Fonts", "フォント"),
+    "기타": ("Other", "その他"),
+    "정리 이동": ("Organized", "整理移動"),
+    "휴지통 이동": ("Moved to Trash", "ゴミ箱へ移動"),
+    "되돌림": ("undone", "取り消し済み"),
+    "정리": ("Organize", "整理"),
+    "이동": ("Move", "移動"),
+    "삭제": ("Delete", "削除"),
+    "언어": ("Language", "言語"),
+}
+
+LANG_FILE = Path.home() / "Library" / "Application Support" / "LazyJanitor" / "lang"
+
+
+def detect_lang():
+    env = os.environ.get("LAZY_JANITOR_LANG", "").lower()
+    if env[:2] in ("ko", "en", "ja"):
+        return env[:2]
+    try:
+        saved = LANG_FILE.read_text(encoding="utf-8").strip()
+        if saved in ("ko", "en", "ja"):
+            return saved
+    except OSError:
+        pass
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        value = os.environ.get(var, "").lower()
+        if value[:2] in ("ko", "en", "ja"):
+            return value[:2]
+    return "ko"
+
+
+LANG = detect_lang()
+_SORTED_PHRASES = sorted(TRANSLATIONS, key=len, reverse=True)
+
+
+def tr(text):
+    if LANG == "ko" or not isinstance(text, str):
+        return text
+    index = 0 if LANG == "en" else 1
+    for phrase in _SORTED_PHRASES:
+        if phrase in text:
+            text = text.replace(phrase, TRANSLATIONS[phrase][index])
+    return text
+
+
+def set_lang(lang):
+    global LANG
+    LANG = lang
+    try:
+        LANG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LANG_FILE.write_text(lang, encoding="utf-8")
+    except OSError:
+        pass
 
 
 def display_name(name) -> str:
@@ -1930,6 +2199,12 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         items = current_list()
         cursor = state["cursor"][tab]
 
+        if key == ord("L"):
+            order = ["ko", "en", "ja"]
+            set_lang(order[(order.index(LANG) + 1) % 3])
+            names = {"ko": "한국어", "en": "English", "ja": "日本語"}
+            state["status"] = f"언어: {names[LANG]}"
+            return True
         if key == ord("q"):
 
             state["notice"] = {
@@ -2484,14 +2759,14 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             def put(row, text, attr=0):
                 if 0 <= row < height:
                     try:
-                        stdscr.addstr(row, 0, _pad(text, width - 1), attr)
+                        stdscr.addstr(row, 0, _pad(tr(text), width - 1), attr)
                     except curses.error:
                         pass
 
             def put_at(row, col, text, attr=0):
                 if 0 <= row < height and 0 <= col < width:
                     try:
-                        stdscr.addstr(row, col, text, attr)
+                        stdscr.addstr(row, col, tr(text), attr)
                     except curses.error:
                         pass
 
