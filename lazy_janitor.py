@@ -48,7 +48,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.13.0"
+VERSION = "1.14.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -97,6 +97,18 @@ def run_self_update() -> bool:
     result = subprocess.run(["brew", "upgrade", "lazy-janitor"], check=False)
     return result.returncode == 0
 
+
+
+# 한글 입력 상태에서도 같은 물리 키로 인식하기 위한 자모→영문 매핑.
+# D/d, A/a, U/u처럼 자모가 같은 대소문자는 구분할 수 없어 소문자로 본다.
+JAMO_KEYS = {
+    "ㅂ": "q", "ㅈ": "w", "ㄷ": "e", "ㄱ": "r", "ㅅ": "t", "ㅛ": "y",
+    "ㅕ": "u", "ㅑ": "i", "ㅐ": "o", "ㅖ": "p", "ㅁ": "a", "ㄴ": "s",
+    "ㅇ": "d", "ㄹ": "f", "ㅎ": "g", "ㅗ": "h", "ㅓ": "j", "ㅏ": "k",
+    "ㅣ": "l", "ㅋ": "z", "ㅌ": "x", "ㅊ": "c", "ㅍ": "v", "ㅠ": "b",
+    "ㅜ": "n", "ㅡ": "m", "ㅃ": "Q", "ㅉ": "W", "ㄸ": "E", "ㄲ": "R",
+    "ㅆ": "T", "ㅒ": "O",
+}
 
 SORT_MODES = ["이름순", "크기 큰순", "크기 작은순", "최신순", "오래된순",
               "종류순", "안 쓴 지 오래된순"]
@@ -1156,7 +1168,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         "dl_recent": True,
         "dl_trash_installers": True,
         "dl_disabled_categories": set(),
-        "dl_selected": set(), "dl_total": 0,
+        "dl_selected": set(), "dl_total": 0, "korean_input": False,
         "dl_items": [],
         "trash_items": None,
         "apps": None,
@@ -1273,6 +1285,11 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             elif isinstance(key, str) and key.isprintable():
                 state["searching"] += key
             return True
+        if isinstance(key, str) and key in JAMO_KEYS:
+            state["korean_input"] = True
+            key = ord(JAMO_KEYS[key])
+        elif isinstance(key, str) and key.isascii() and key.isalpha():
+            state["korean_input"] = False
         if state["confirm"] is not None:
             pending = state["confirm"]
             if key in (ord("j"), 258):  # ↓ 목록 스크롤
@@ -1364,7 +1381,7 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 else:
                     state["dl_selected"].add(path)
                 state["cursor"][0] = min(cursor + 1, len(items) - 1)
-            elif key == ord("A") and items:
+            elif key in (ord("A"), ord("a")) and items:
                 visible_paths = {str(i["path"]) for i in items}
                 if visible_paths <= state["dl_selected"]:
                     state["dl_selected"] -= visible_paths
@@ -1380,8 +1397,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     state["dl_disabled_categories"] = (
                         all_categories - {category})
                 state["cursor"][0] = 0
-            elif key in (ord("d"), ord("D")) and items:
-                permanent = key == ord("D")
+            elif key in (ord("d"), ord("D"), ord("x")) and items:
+                permanent = key in (ord("D"), ord("x"))
                 targets = [i for i in items
                            if str(i["path"]) in state["dl_selected"]]
                 if not targets:
@@ -1507,8 +1524,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 else:
                     state["app_selected"].add(path)
                 state["cursor"][2] = min(cursor + 1, len(items) - 1)
-            elif key in (ord("d"), ord("D")) and items:
-                permanent = key == ord("D")
+            elif key in (ord("d"), ord("D"), ord("x")) and items:
+                permanent = key in (ord("D"), ord("x"))
                 selected = [a for a in items
                             if str(a["path"]) in state["app_selected"]]
                 if not selected:
@@ -1647,7 +1664,9 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 for i, t in enumerate(titles))
             put(0, f"Lazy Janitor {VERSION} — 다운로드·휴지통·앱 정리",
                 curses.A_BOLD)
-            put(1, header, curses.color_pair(3))
+            put(1, header + ("   [한글 입력 상태 — 키는 그대로 동작]"
+                             if state["korean_input"] else ""),
+                curses.color_pair(3))
             if state["update"]:
                 put(4, f"★ 새 버전 {state['update']} 있음 — "
                        "U 눌러 업데이트하세요 ★",
