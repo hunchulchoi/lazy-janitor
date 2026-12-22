@@ -47,7 +47,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -98,7 +98,7 @@ def run_self_update() -> bool:
 
 
 SORT_MODES = ["이름순", "크기 큰순", "크기 작은순", "최신순", "오래된순",
-              "종류순"]
+              "종류순", "안 쓴 지 오래된순"]
 
 
 def sort_items(items, mode: int):
@@ -115,6 +115,11 @@ def sort_items(items, mode: int):
     if mode == 5:
         return sorted(items, key=lambda i: (i.get("category", ""),
                                             name_of(i)))
+    if mode == 6:
+        # 마지막 사용 기록이 없는 앱이 맨 위로
+        return sorted(items,
+                      key=lambda i: (i.get("last_used") is not None,
+                                     i.get("last_used") or 0))
     return sorted(items, key=name_of)
 
 
@@ -395,6 +400,9 @@ def list_apps(app_dirs=None):
                 "mtime": mtime,
                 "location": str(base),
             })
+    last_used = app_last_used([a["path"] for a in apps])
+    for a in apps:
+        a["last_used"] = last_used.get(str(a["path"]))
     return sorted(apps, key=lambda a: a["size"], reverse=True)
 
 
@@ -468,6 +476,39 @@ def detect_brew_cask(app_path: Path, caskroom: Path = None):
             except (PermissionError, NotADirectoryError):
                 continue
     return None
+
+
+
+def app_last_used(paths):
+    """Spotlight 메타데이터(kMDItemLastUsedDate)로 마지막 사용 시각을 읽는다.
+
+    {경로 문자열: epoch} 반환. 기록이 없으면 키가 없다.
+    """
+    result = {}
+    if not paths or not shutil.which("mdls"):
+        return result
+    try:
+        proc = subprocess.run(
+            ["mdls", "-name", "kMDItemLastUsedDate",
+             "-name", "kMDItemPath", *[str(p) for p in paths]],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return result
+    current_path = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("kMDItemPath"):
+            current_path = line.split("=", 1)[1].strip().strip('"')
+        elif line.startswith("kMDItemLastUsedDate") and current_path:
+            value = line.split("=", 1)[1].strip()
+            if value and value != "(null)":
+                try:
+                    moment = datetime.strptime(
+                        value, "%Y-%m-%d %H:%M:%S %z")
+                    result[current_path] = moment.timestamp()
+                except ValueError:
+                    pass
+            current_path = None
+    return result
 
 
 def human_size(size: int) -> str:
@@ -1408,19 +1449,23 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                        f"{human_size(sum(a['size'] for a in items))} (크기순) · "
                        f"선택 {len(state['app_selected'])}개")
                 put(3, "Enter: 앱만 휴지통으로 · d: 관련 파일까지 정식 삭제 (brew 앱은 brew uninstall)")
-                name_w = max(20, width - 58)
+                name_w = max(20, width - 62)
                 columns = [("선택", 4, "left"), ("앱 이름", name_w, "left"),
-                           ("크기", 10, "right"), ("수정일", 10, "left"),
-                           ("위치", 18, "left")]
+                           ("크기", 10, "right"),
+                           ("마지막 사용", 16, "left"),
+                           ("위치", 16, "left")]
                 rows = [
                     (_table_row([
                         ("[x]" if str(a["path"]) in state["app_selected"]
                          else "[ ]", 4, "left"),
                         (a["name"], name_w, "left"),
                         (human_size(a["size"]), 10, "right"),
-                        (datetime.fromtimestamp(a["mtime"])
-                         .strftime("%Y-%m-%d"), 10, "left"),
-                        (a["location"], 18, "left")]), False, a["size"])
+                        ((datetime.fromtimestamp(a["last_used"])
+                          .strftime("%Y-%m-%d")
+                          + f" ({int((time.time() - a['last_used']) // 86400)}일 전)")
+                         if a.get("last_used") else "기록 없음",
+                         16, "left"),
+                        (a["location"], 16, "left")]), False, a["size"])
                     for a in items]
                 footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 선택 · Enter 휴지통으로 · d 정식 삭제 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
@@ -1428,7 +1473,8 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
             # 정렬 중인 열 헤더에 방향 화살표
             sort_col = {0: (0, "▲"), 1: ("크기", "▼"), 2: ("크기", "▲"),
                         3: ("수정일", "▼"), 4: ("수정일", "▲"),
-                        5: ("종류", "▲")}[state["sort"][tab]]
+                        5: ("종류", "▲"),
+                        6: ("마지막 사용", "▲")}[state["sort"][tab]]
             columns = [
                 (title + sort_col[1]
                  if (sort_col[0] == 0 and idx == (1 if tab == 2 else 0))
