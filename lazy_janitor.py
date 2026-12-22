@@ -46,7 +46,7 @@ HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                 / "LazyJanitor" / "history.json")
 LEGACY_HISTORY_PATH = (Path.home() / "Library" / "Application Support"
                        / "DownloadsOrganizer" / "history.json")
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 UPDATE_CHECK_URL = ("https://raw.githubusercontent.com/hunchulchoi/"
                     "lazy-janitor/main/pyproject.toml")
 
@@ -934,8 +934,11 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
         if state["apps"] is not None:
             refresh_apps()
 
-    def confirm(message, action):
-        state["confirm"] = (message, action)
+    def confirm(message, action, lines=None, title=None):
+        # lines: [(이름, 크기, 부가정보)] — 실행 전에 대상 목록을 보여준다
+        state["confirm"] = {"message": message, "action": action,
+                            "lines": lines or [], "title": title or message,
+                            "scroll": 0}
 
     def handle_key(key):
         """종료하면 False."""
@@ -955,11 +958,20 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 state["searching"] += key
             return True
         if state["confirm"] is not None:
-            message, action = state["confirm"]
-            state["confirm"] = None
-            if key in (ord("y"), ord("Y")):
-                action()
+            pending = state["confirm"]
+            if key in (ord("j"), 258):  # ↓ 목록 스크롤
+                pending["scroll"] += 1
+            elif key in (ord("k"), 259):  # ↑
+                pending["scroll"] = max(0, pending["scroll"] - 1)
+            elif key == 338:  # PgDn
+                pending["scroll"] += 10
+            elif key == 339:  # PgUp
+                pending["scroll"] = max(0, pending["scroll"] - 10)
+            elif key in (ord("y"), ord("Y")):
+                state["confirm"] = None
+                pending["action"]()
             else:
+                state["confirm"] = None
                 state["status"] = "취소했습니다"
             return True
 
@@ -1049,7 +1061,19 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                         f"{len(moved)}개 정리 완료"
                         + (f", {len(failed)}개 실패" if failed else ""))
                     refresh_downloads()
-                confirm(message, apply_downloads)
+                ordered = sorted(
+                    items,
+                    key=lambda i: (i["action"] != "trash", -i["size"]))
+                lines = [
+                    (i["path"].name, i["size"],
+                     "휴지통으로 삭제" if i["action"] == "trash"
+                     else DEST_ROOT_NAME + "/" + i["category"] + "/")
+                    for i in ordered]
+                confirm(message, apply_downloads, lines=lines,
+                        title=f"정리할 목록 {len(items)}개 · "
+                              f"{human_size(sum(i['size'] for i in items))}"
+                              + (f" · 휴지통행 {trash_count}개"
+                                 if trash_count else ""))
         elif tab == 1:
             if key == ord("e"):
                 old = [i for i in items
@@ -1067,7 +1091,14 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     confirm(
                         f"수정일 30일 지난 항목 {len(old)}개"
                         f"({human_size(sum(i['size'] for i in old))})를 "
-                        "영구 삭제할까요? 되돌릴 수 없습니다.", empty_old)
+                        "영구 삭제할까요? 되돌릴 수 없습니다.", empty_old,
+                        lines=[(i["path"].name, i["size"],
+                                datetime.fromtimestamp(i["mtime"])
+                                .strftime("%Y-%m-%d"))
+                               for i in sorted(old,
+                                               key=lambda x: -x["size"])],
+                        title=f"영구 삭제할 목록 {len(old)}개 · "
+                              f"{human_size(sum(i['size'] for i in old))}")
             elif key == ord("E"):
                 if not items:
                     state["status"] = "휴지통이 비어 있습니다"
@@ -1081,7 +1112,14 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                     confirm(
                         f"휴지통 전체 {len(items)}개"
                         f"({human_size(sum(i['size'] for i in items))})를 "
-                        "영구 삭제할까요? 되돌릴 수 없습니다.", empty_all)
+                        "영구 삭제할까요? 되돌릴 수 없습니다.", empty_all,
+                        lines=[(i["path"].name, i["size"],
+                                datetime.fromtimestamp(i["mtime"])
+                                .strftime("%Y-%m-%d"))
+                               for i in sorted(items,
+                                               key=lambda x: -x["size"])],
+                        title=f"영구 삭제할 목록 {len(items)}개 · "
+                              f"{human_size(sum(i['size'] for i in items))}")
         elif tab == 2:
             if key == ord(" ") and items:
                 path = str(items[cursor]["path"])
@@ -1096,10 +1134,6 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 if not selected:
                     state["status"] = "스페이스로 앱을 먼저 선택하세요"
                 else:
-                    names = ", ".join(a["name"] for a in selected[:5])
-                    if len(selected) > 5:
-                        names += f" 외 {len(selected) - 5}개"
-
                     def trash_apps(selected=selected):
                         moved, failed = move_to_trash(
                             [a["path"] for a in selected],
@@ -1110,9 +1144,14 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                                "(권한이 필요할 수 있음)" if failed else ""))
                         refresh_apps()
                     confirm(
-                        f"앱 {len(selected)}개({names})를 휴지통으로 "
-                        "보낼까요? 설정 파일은 남고, 휴지통을 비우기 전에는 "
-                        "되돌릴 수 있습니다.", trash_apps)
+                        f"앱 {len(selected)}개를 휴지통으로 보낼까요? "
+                        "설정 파일은 남고, 휴지통을 비우기 전에는 "
+                        "되돌릴 수 있습니다.", trash_apps,
+                        lines=[(a["name"], a["size"], a["location"])
+                               for a in sorted(selected,
+                                               key=lambda x: -x["size"])],
+                        title=f"휴지통으로 보낼 앱 {len(selected)}개 · "
+                              f"{human_size(sum(a['size'] for a in selected))}")
         # 탭을 처음 열면 목록을 불러온다
         if state["tab"] == 1 and state["trash_items"] is None:
             refresh_trash()
@@ -1237,6 +1276,15 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 footer = ("↑↓/jk 이동 · / 검색 · s 정렬 · 스페이스 선택 · a/Enter 선택한 앱 휴지통으로 · "
                           "u 되돌리기 · g 새로고침 · Tab 탭 이동 · q 종료")
 
+            # 정렬 중인 열 헤더에 방향 화살표
+            sort_col = {0: (0, "▲"), 1: ("크기", "▼"), 2: ("크기", "▲"),
+                        3: ("수정일", "▼"), 4: ("수정일", "▲"),
+                        5: ("종류", "▲")}[state["sort"][tab]]
+            columns = [
+                (title + sort_col[1]
+                 if (sort_col[0] == 0 and idx == (1 if tab == 2 else 0))
+                 or title == sort_col[0] else title, w, a)
+                for idx, (title, w, a) in enumerate(columns)]
             list_top, list_bottom = 5, height - 3
             put(list_top, "  " + _table_row(columns),
                 curses.A_BOLD | curses.A_UNDERLINE)
@@ -1261,11 +1309,37 @@ def run_tui(root: Path, trash_dir: Path = None, app_dirs=None,
                 marker = "> " if index == cursor else "  "
                 put(list_top + 1 + offset, marker + text, attr)
 
+            if state["confirm"] is not None and state["confirm"]["lines"]:
+                pending = state["confirm"]
+                lines = pending["lines"]
+                put(4, pending["title"], curses.A_BOLD
+                    | curses.color_pair(3))
+                visible_lines = max(1, height - 3 - 5)
+                pending["scroll"] = min(
+                    pending["scroll"],
+                    max(0, len(lines) - visible_lines))
+                name_w = max(24, width - 40)
+                for offset, (name, size, extra) in enumerate(
+                        lines[pending["scroll"]:
+                              pending["scroll"] + visible_lines]):
+                    tier = size_tier(size)
+                    attr = curses.color_pair(3 + tier) if tier else 0
+                    if tier == 3:
+                        attr |= curses.A_BOLD
+                    put(5 + offset, "  " + _table_row([
+                        (name, name_w, "left"),
+                        (human_size(size), 10, "right"),
+                        (extra, 20, "left")]), attr)
+                if len(lines) > visible_lines:
+                    put(height - 3,
+                        f"  {pending['scroll'] + 1}–"
+                        f"{min(len(lines), pending['scroll'] + visible_lines)}"
+                        f" / {len(lines)}개 · j/k 스크롤", curses.A_DIM)
             if state["searching"] is not None:
                 put(height - 2, f"검색: {state['searching']}▌  "
                                 "(Enter 적용 · Esc 취소)", curses.A_BOLD)
             elif state["confirm"] is not None:
-                put(height - 2, state["confirm"][0] + "  [y/N]",
+                put(height - 2, state["confirm"]["message"] + "  [y/N]",
                     curses.A_BOLD)
             elif state["status"]:
                 put(height - 2, state["status"])
